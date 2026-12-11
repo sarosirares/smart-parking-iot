@@ -1,0 +1,38 @@
+Web Application & Backend
+
+- Configurarea proiectului Python si Flask.
+- Realizarea interfetei web (HTML, CSS, JavaScript).
+- Crearea hartii 2D cu cele 5 locuri de parcare.
+- Afisarea in timp real a locurilor libere, ocupate si rezervate.
+- Implementarea bazei de date. (putem oricare)
+- Inregistrarea si autentificarea utilizatorilor.
+- Implementarea sistemului de rezervari si expirarea automata dupa 15 minute.
+- Gestionarea sesiunilor de parcare (intrare, durata, cost).
+- Implementarea platilor simulate si a timpului disponibil pentru iesire dupa plata.
+- Realizarea API-urilor pentru comunicarea cu partea hardware.
+- Panou de administrare pentru istoric si control.
+
+Hardware & Computer Vision
+
+- Configurarea Raspberry Pi si a camerei.
+- Instalarea bibliotecilor necesare pentru procesarea imaginilor.
+- Implementarea recunoasterii numerelor de inmatriculare folosind Python, OpenCV si ce mai folosim.
+- Configurarea Arduino.
+- Conectarea si citirea celor 5 senzori ultrasonici.
+- Controlul LED-urilor pentru fiecare loc (liber, ocupat, rezervat).
+- Controlul celor 2 servomotoare pentru bariere.
+- Afisarea numarului de locuri disponibile pe LCD.
+- Implementarea comunicarii USB Serial intre Arduino si Raspberry Pi.
+- Testarea individuala a componentelor hardware.
+
+Impreuna
+
+- Stabilirea formatului mesajelor dintre Raspberry Pi, Arduino si aplicatia web.
+- Integrarea recunoasterii numerelor cu sistemul de rezervari.
+- Integrarea senzorilor cu harta parcarii.
+- Verificarea deschiderii barierelor in functie de autorizare.
+- Testarea fluxului complet: rezervare intrare parcare plata iesire.
+- Testarea intrarii fara rezervare.
+- Testarea situatiilor speciale: parcare plina, rezervare expirata, numar nerecunoscut, conexiune pierduta.
+- Realizarea machetei din lemn si a masinutelor printate 3D.
+- Pregatirea documentatiei si prezentarii finale.
