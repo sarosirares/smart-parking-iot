@@ -8,7 +8,7 @@ from pathlib import Path
 
 from flask import Flask, g, jsonify, render_template, session
 
-from . import auth, database, vehicles
+from . import auth, database, reservations, vehicles
 
 
 TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "frontend" / "templates"
@@ -25,6 +25,9 @@ def create_app(database_path=database.DEFAULT_DATABASE_PATH):
         SESSION_COOKIE_SECURE=os.environ.get("SMART_PARKING_SECURE_COOKIE") == "1",
         SESSION_REFRESH_EACH_REQUEST=False,
         PERMANENT_SESSION_LIFETIME=timedelta(seconds=auth.SESSION_SECONDS),
+        ARRIVAL_WINDOW_SECONDS=reservations.arrival_window_seconds(
+            os.environ.get("SMART_PARKING_ARRIVAL_WINDOW_SECONDS")
+        ),
     )
 
     def get_db(*, writable=False):
@@ -51,17 +54,22 @@ def create_app(database_path=database.DEFAULT_DATABASE_PATH):
 
     app.register_blueprint(auth.create_blueprint(get_db))
     app.register_blueprint(vehicles.create_blueprint(get_db))
+    app.register_blueprint(reservations.create_blueprint(get_db))
 
     @app.get("/")
     def index():
         user = None
+        saved_vehicles = []
         if app.secret_key and "user_id" in session:
             try:
                 user = auth.current_user(get_db)
+                if user:
+                    saved_vehicles = database.list_vehicles(get_db(), user["id"])
             except sqlite3.Error:
                 app.logger.warning("Could not load the signed-in account")
         return render_template(
             "index.html", auth_enabled=bool(app.secret_key), user=user,
+            saved_vehicles=saved_vehicles,
             csrf_token=auth.csrf_token() if user else None,
         ), {"Cache-Control": "no-store"}
 

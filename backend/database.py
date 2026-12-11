@@ -69,6 +69,10 @@ class VehicleConflict(ValueError):
     """The requested change conflicts with the association's current state."""
 
 
+class ReservationConflict(ValueError):
+    """The selected spot or reservation is no longer available for the action."""
+
+
 def list_vehicles(connection, user_id, *, include_archived=False):
     """List the account's selectable vehicles, optionally including archived ones."""
     return connection.execute(
@@ -145,22 +149,84 @@ def create_reservation(connection, user_id, vehicle_id, spot_id, arrival_window_
     with write_transaction(connection):
         now = int(time.time())
         _expire_reservations(connection, now)
-        if get_selectable_vehicle(connection, user_id, vehicle_id) is None:
-            raise ValueError("Select an active vehicle from your account")
-        spot = connection.execute(
-            "SELECT is_occupied FROM parking_spots WHERE id = ?", (spot_id,)
-        ).fetchone()
-        if spot is None or spot["is_occupied"] != 0:
-            raise ValueError("Parking spot must have a confirmed free reading")
+        return _insert_reservation(connection, user_id, vehicle_id, spot_id, now, arrival_window_seconds)
 
-        # The indexes and triggers check logical availability at insertion.
-        return connection.execute(
+
+def reserve_for_account(connection, user_id, spot_number, arrival_window_seconds, *, vehicle_id=None, plate=None):
+    """Resolve the vehicle and reserve a spot in a single write transaction."""
+    normalized_plate = normalize_license_plate(plate) if plate is not None else None
+    with write_transaction(connection):
+        now = int(time.time())
+        _expire_reservations(connection, now)
+        spot = connection.execute(
+            "SELECT id FROM parking_spots WHERE spot_number = ?", (spot_number,)
+        ).fetchone()
+        if spot is None:
+            raise ValueError("Select a valid parking spot.")
+        if normalized_plate is not None:
+            saved = connection.execute(
+                "SELECT id FROM vehicles WHERE user_id = ? AND license_plate = ? AND is_archived = 0",
+                (user_id, normalized_plate),
+            ).fetchone()
+            vehicle_id = saved["id"] if saved else add_or_reactivate_vehicle(connection, user_id, normalized_plate)
+        return _insert_reservation(connection, user_id, vehicle_id, spot["id"], now, arrival_window_seconds)
+
+
+def _insert_reservation(connection, user_id, vehicle_id, spot_id, now, arrival_window_seconds):
+    if get_selectable_vehicle(connection, user_id, vehicle_id) is None:
+        raise ValueError("Select an active vehicle from your account")
+    spot = connection.execute(
+        "SELECT is_occupied FROM parking_spots WHERE id = ?", (spot_id,)
+    ).fetchone()
+    if spot is None or spot["is_occupied"] != 0:
+        raise ReservationConflict("Parking spot must have a confirmed free reading")
+
+    # The indexes and triggers check logical availability inside the write lock.
+    return connection.execute(
+        """
+        INSERT INTO reservations (user_id, vehicle_id, spot_id, created_at, expires_at, status)
+        VALUES (?, ?, ?, ?, ?, 'active')
+        """,
+        (user_id, vehicle_id, spot_id, now, now + arrival_window_seconds),
+    ).lastrowid
+
+
+def list_reservations(connection, user_id, now):
+    """Return the account's history with overdue reservations shown as expired."""
+    return connection.execute(
+        """
+        SELECT r.id, p.spot_number, v.license_plate, r.created_at, r.expires_at,
+               CASE WHEN r.status = 'active' AND r.expires_at <= ?
+                    THEN 'expired' ELSE r.status END AS status
+        FROM reservations AS r
+        JOIN parking_spots AS p ON p.id = r.spot_id
+        JOIN vehicles AS v ON v.id = r.vehicle_id
+        WHERE r.user_id = ?
+        ORDER BY r.created_at DESC, r.id DESC
+        """,
+        (now, user_id),
+    ).fetchall()
+
+
+def cancel_reservation(connection, user_id, reservation_id):
+    """Cancel an owned live reservation, returning false for an unknown ID."""
+    with write_transaction(connection):
+        now = int(time.time())
+        result = connection.execute(
             """
-            INSERT INTO reservations (user_id, vehicle_id, spot_id, created_at, expires_at, status)
-            VALUES (?, ?, ?, ?, ?, 'active')
+            UPDATE reservations SET status = 'cancelled'
+            WHERE id = ? AND user_id = ? AND status = 'active' AND expires_at > ?
             """,
-            (user_id, vehicle_id, spot_id, now, now + arrival_window_seconds),
-        ).lastrowid
+            (reservation_id, user_id, now),
+        )
+        if result.rowcount:
+            return True
+        owned = connection.execute(
+            "SELECT 1 FROM reservations WHERE id = ? AND user_id = ?", (reservation_id, user_id)
+        ).fetchone()
+        if owned:
+            raise ReservationConflict("This reservation is no longer active.")
+        return False
 
 
 def convert_reservation_to_session(connection, reservation_id, user_id):

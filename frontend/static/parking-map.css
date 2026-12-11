@@ -157,3 +157,19 @@ a { color: #d0dbe8; }
     .spot-status { font-size: 17px; }
     .lane-label { font-size: 18px; }
 }
+
+.reservation-panel {
+    margin-bottom: 20px;
+    padding: 16px;
+    border: 1px solid #333842;
+    border-radius: 12px;
+    background: #21252b;
+}
+
+.reservation-panel h2 { font-size: 1rem; }
+.reservation-panel fieldset { border: 1px solid #424852; }
+.reservation-panel label { display: block; margin: 8px 0; }
+.reservation-panel :is(input, select, button) { font: inherit; }
+.reservation-panel li { margin-block: 8px; }
+.reservation-panel li button { margin-inline-start: 8px; }
+.reservation-panel time { font-variant-numeric: tabular-nums; }

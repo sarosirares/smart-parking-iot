@@ -61,6 +61,42 @@
             </svg>
         </div>
         <p id="map-message" class="map-message" role="status"></p>
+        {% if user %}
+        <section id="reservation-panel" class="reservation-panel"
+                 data-url="{{ url_for('reservations.list_for_account') }}"
+                 aria-label="My reservations">
+            <form id="reservation-form" action="{{ url_for('reservations.create') }}" method="post" hidden>
+                <h2>Reserve <span id="reservation-spot"></span></h2>
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="spot_number">
+                <fieldset>
+                    <legend>Choose a saved vehicle or enter a plate</legend>
+                    <label>Saved vehicle
+                        <select name="vehicle_id">
+                            <option value="">Select a vehicle</option>
+                            {% for vehicle in saved_vehicles %}
+                            <option value="{{ vehicle.id }}">{{ vehicle.license_plate }}</option>
+                            {% endfor %}
+                        </select>
+                    </label>
+                    <label>License plate
+                        <input name="license_plate" placeholder="CJ12ABC">
+                    </label>
+                    <button type="submit">Reserve spot</button>
+                </fieldset>
+            </form>
+            <p id="reservation-message" role="status"></p>
+            <p id="reservation-sign-in" hidden><a href="{{ url_for('auth.login') }}">Sign in again</a></p>
+            <div id="reservation-lists">
+                <h2>Active reservations</h2>
+                <ul id="active-reservations"></ul>
+                <h2>Reservation history</h2>
+                <ul id="reservation-history"></ul>
+            </div>
+        </section>
+        {% elif auth_enabled %}
+        <p id="reservation-sign-in" hidden><a href="{{ url_for('auth.login') }}">Sign in to reserve this spot</a></p>
+        {% endif %}
         <noscript><p>Enable JavaScript to see live parking availability.</p></noscript>
         <nav class="service-links" aria-label="Parking information">
             <a href="{{ url_for('health') }}">Server and database health</a>
