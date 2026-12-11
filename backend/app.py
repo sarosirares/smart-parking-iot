@@ -1,12 +1,14 @@
-"""Read-only Flask endpoints for the Smart Parking prototype."""
+"""Flask application for the Smart Parking prototype."""
 
+import os
 import sqlite3
 import time
+from datetime import timedelta
 from pathlib import Path
 
-from flask import Flask, g, jsonify, render_template
+from flask import Flask, g, jsonify, render_template, session
 
-from . import database
+from . import auth, database
 
 
 TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "frontend" / "templates"
@@ -14,27 +16,52 @@ TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "frontend" / "templates"
 
 def create_app(database_path=database.DEFAULT_DATABASE_PATH):
     app = Flask(__name__, template_folder=str(TEMPLATE_DIR), static_folder=None)
-    app.config["DATABASE_PATH"] = Path(database_path)
+    app.config.update(
+        DATABASE_PATH=Path(database_path),
+        SECRET_KEY=os.environ.get("SMART_PARKING_SECRET_KEY") or None,
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=os.environ.get("SMART_PARKING_SECURE_COOKIE") == "1",
+        SESSION_REFRESH_EACH_REQUEST=False,
+        PERMANENT_SESSION_LIFETIME=timedelta(seconds=auth.SESSION_SECONDS),
+    )
 
-    def get_db():
-        if "db" not in g:
+    def get_db(*, writable=False):
+        key = "write_db" if writable else "read_db"
+        if key not in g:
             path = app.config["DATABASE_PATH"]
             # sqlite3.connect() would otherwise create an empty file.
-            if not path.is_file():
-                raise sqlite3.OperationalError("Parking database file is missing")
-            g.db = database.connect(path)
-            g.db.execute("PRAGMA query_only = ON")
-        return g.db
+            try:
+                if not path.is_file():
+                    raise sqlite3.OperationalError("Parking database file is missing")
+                setattr(g, key, database.connect(path))
+            except (OSError, RuntimeError):
+                raise sqlite3.OperationalError("Could not open database") from None
+            if not writable:
+                getattr(g, key).execute("PRAGMA query_only = ON")
+        return getattr(g, key)
 
     @app.teardown_appcontext
     def close_db(_error):
-        connection = g.pop("db", None)
-        if connection is not None:
-            connection.close()
+        for key in ("read_db", "write_db"):
+            connection = g.pop(key, None)
+            if connection is not None:
+                connection.close()
+
+    app.register_blueprint(auth.create_blueprint(get_db))
 
     @app.get("/")
     def index():
-        return render_template("index.html")
+        user = None
+        if app.secret_key and "user_id" in session:
+            try:
+                user = auth.current_user(get_db)
+            except sqlite3.Error:
+                app.logger.warning("Could not load the signed-in account")
+        return render_template(
+            "index.html", auth_enabled=bool(app.secret_key), user=user,
+            csrf_token=auth.csrf_token() if user else None,
+        ), {"Cache-Control": "no-store"}
 
     @app.get("/api/health")
     def health():
@@ -43,7 +70,7 @@ def create_app(database_path=database.DEFAULT_DATABASE_PATH):
                 "SELECT spot_number, is_occupied, updated_at FROM parking_spots LIMIT 1"
             ).fetchone()
         except sqlite3.Error:
-            app.logger.exception("Parking database health check failed")
+            app.logger.error("Parking database health check failed")
             return jsonify(server="ok", database="unavailable"), 503
         return jsonify(server="ok", database="ok")
 
@@ -66,7 +93,7 @@ def create_app(database_path=database.DEFAULT_DATABASE_PATH):
                 (int(time.time()),),
             ).fetchall()
         except sqlite3.Error:
-            app.logger.exception("Could not read parking spots")
+            app.logger.error("Could not read parking spots")
             return jsonify(error="database_unavailable"), 503
         return jsonify(spots=[_serialize_spot(row) for row in rows])
 

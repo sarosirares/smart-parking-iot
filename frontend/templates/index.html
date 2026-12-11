@@ -7,6 +7,15 @@
 </head>
 <body>
     <h1>Smart Parking</h1>
+    {% if user %}
+    <p>Signed in as {{ user.username }}</p>
+    <form method="post" action="{{ url_for('auth.logout') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit">Log out</button>
+    </form>
+    {% elif auth_enabled %}
+    <p><a href="{{ url_for('auth.register') }}">Register</a> · <a href="{{ url_for('auth.login') }}">Log in</a></p>
+    {% endif %}
     <nav aria-label="Parking information">
         <ul>
             <li><a href="{{ url_for('health') }}">Server and database health</a></li>
