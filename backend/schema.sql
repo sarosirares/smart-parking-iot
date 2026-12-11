@@ -1,0 +1,235 @@
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY,
+    username TEXT COLLATE NOCASE NOT NULL UNIQUE CHECK (length(trim(username)) > 0),
+    email TEXT COLLATE NOCASE NOT NULL UNIQUE CHECK (length(trim(email)) > 0),
+    password_hash TEXT NOT NULL CHECK (length(trim(password_hash)) > 0),
+    role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
+    created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer')
+);
+
+CREATE TABLE IF NOT EXISTS vehicles (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    license_plate TEXT NOT NULL CHECK (
+        length(license_plate) > 0
+        AND instr(license_plate, char(0)) = 0
+        AND license_plate NOT GLOB '*[^A-Z0-9]*'
+    ),
+    created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer'),
+    UNIQUE (user_id, license_plate),
+    UNIQUE (id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS parking_spots (
+    id INTEGER PRIMARY KEY,
+    spot_number TEXT NOT NULL UNIQUE CHECK (length(trim(spot_number)) > 0),
+    is_occupied INTEGER,
+    updated_at INTEGER,
+    -- CHECK accepts NULL, so explicitly require both fields for a known reading.
+    CHECK (
+        (is_occupied IS NULL AND updated_at IS NULL)
+        OR (
+            is_occupied IS NOT NULL AND updated_at IS NOT NULL
+            AND typeof(is_occupied) = 'integer' AND is_occupied IN (0, 1)
+            AND typeof(updated_at) = 'integer'
+        )
+    )
+);
+
+CREATE TABLE IF NOT EXISTS reservations (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    vehicle_id INTEGER NOT NULL,
+    spot_id INTEGER NOT NULL REFERENCES parking_spots(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer'),
+    expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at > created_at),
+    status TEXT NOT NULL CHECK (status IN ('active', 'used', 'expired', 'cancelled')),
+    FOREIGN KEY (vehicle_id, user_id)
+        REFERENCES vehicles(id, user_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    UNIQUE (id, user_id, vehicle_id, spot_id)
+);
+
+CREATE TABLE IF NOT EXISTS parking_sessions (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    vehicle_id INTEGER NOT NULL,
+    spot_id INTEGER NOT NULL REFERENCES parking_spots(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    reservation_id INTEGER UNIQUE,
+    entry_time INTEGER NOT NULL CHECK (typeof(entry_time) = 'integer'),
+    exit_time INTEGER,
+    status TEXT NOT NULL CHECK (status IN ('active', 'paid', 'completed')),
+    CHECK (
+        (status IN ('active', 'paid') AND exit_time IS NULL)
+        OR (status = 'completed' AND typeof(exit_time) = 'integer' AND exit_time >= entry_time)
+    ),
+    FOREIGN KEY (vehicle_id, user_id)
+        REFERENCES vehicles(id, user_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    -- A linked reservation must match the session's account, vehicle and spot.
+    FOREIGN KEY (reservation_id, user_id, vehicle_id, spot_id)
+        REFERENCES reservations(id, user_id, vehicle_id, spot_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS payments (
+    id INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL REFERENCES parking_sessions(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    amount INTEGER NOT NULL CHECK (typeof(amount) = 'integer' AND amount >= 0),
+    paid_at INTEGER NOT NULL CHECK (typeof(paid_at) = 'integer'),
+    valid_until INTEGER NOT NULL CHECK (typeof(valid_until) = 'integer' AND valid_until >= paid_at)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_reservation_per_spot
+    ON reservations(spot_id) WHERE status = 'active';
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_unfinished_session_per_spot
+    ON parking_sessions(spot_id) WHERE status IN ('active', 'paid');
+
+-- A saved plate and its account identify the vehicle in current and historical rows.
+CREATE TRIGGER IF NOT EXISTS preserve_vehicle_identity
+BEFORE UPDATE OF user_id, license_plate ON vehicles
+WHEN NEW.user_id IS NOT OLD.user_id
+    OR NEW.license_plate COLLATE BINARY IS NOT OLD.license_plate
+BEGIN
+    SELECT RAISE(ABORT, 'Vehicle account and license plate are immutable');
+END;
+
+-- Resolve the normalized plate through vehicles so claims also conflict across accounts.
+CREATE TRIGGER IF NOT EXISTS reservations_check_allocation_on_insert
+BEFORE INSERT ON reservations
+WHEN NEW.status = 'active'
+BEGIN
+    SELECT RAISE(ABORT, 'License plate already has an active reservation')
+    WHERE EXISTS (
+        SELECT 1
+        FROM reservations AS claim
+        JOIN vehicles AS existing_vehicle ON existing_vehicle.id = claim.vehicle_id
+        JOIN vehicles AS new_vehicle ON new_vehicle.id = NEW.vehicle_id
+        WHERE claim.status = 'active'
+          AND existing_vehicle.license_plate = new_vehicle.license_plate
+    );
+
+    SELECT RAISE(ABORT, 'Spot or license plate already has an unfinished parking session')
+    WHERE EXISTS (
+        SELECT 1
+        FROM parking_sessions AS claim
+        JOIN vehicles AS existing_vehicle ON existing_vehicle.id = claim.vehicle_id
+        JOIN vehicles AS new_vehicle ON new_vehicle.id = NEW.vehicle_id
+        WHERE claim.status IN ('active', 'paid')
+          AND (claim.spot_id = NEW.spot_id OR existing_vehicle.license_plate = new_vehicle.license_plate)
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS reservations_check_allocation_on_update
+BEFORE UPDATE ON reservations
+WHEN NEW.status = 'active'
+BEGIN
+    SELECT RAISE(ABORT, 'License plate already has an active reservation')
+    WHERE EXISTS (
+        SELECT 1
+        FROM reservations AS claim
+        JOIN vehicles AS existing_vehicle ON existing_vehicle.id = claim.vehicle_id
+        JOIN vehicles AS new_vehicle ON new_vehicle.id = NEW.vehicle_id
+        WHERE claim.status = 'active'
+          AND claim.id <> OLD.id
+          AND existing_vehicle.license_plate = new_vehicle.license_plate
+    );
+
+    SELECT RAISE(ABORT, 'Spot or license plate already has an unfinished parking session')
+    WHERE EXISTS (
+        SELECT 1
+        FROM parking_sessions AS claim
+        JOIN vehicles AS existing_vehicle ON existing_vehicle.id = claim.vehicle_id
+        JOIN vehicles AS new_vehicle ON new_vehicle.id = NEW.vehicle_id
+        WHERE claim.status IN ('active', 'paid')
+          AND (claim.spot_id = NEW.spot_id OR existing_vehicle.license_plate = new_vehicle.license_plate)
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS parking_sessions_check_allocation_on_insert
+BEFORE INSERT ON parking_sessions
+WHEN NEW.status IN ('active', 'paid')
+BEGIN
+    SELECT RAISE(ABORT, 'License plate already has an unfinished parking session')
+    WHERE EXISTS (
+        SELECT 1
+        FROM parking_sessions AS claim
+        JOIN vehicles AS existing_vehicle ON existing_vehicle.id = claim.vehicle_id
+        JOIN vehicles AS new_vehicle ON new_vehicle.id = NEW.vehicle_id
+        WHERE claim.status IN ('active', 'paid')
+          AND existing_vehicle.license_plate = new_vehicle.license_plate
+    );
+
+    SELECT RAISE(ABORT, 'Spot or license plate already has an active reservation')
+    WHERE EXISTS (
+        SELECT 1
+        FROM reservations AS claim
+        JOIN vehicles AS existing_vehicle ON existing_vehicle.id = claim.vehicle_id
+        JOIN vehicles AS new_vehicle ON new_vehicle.id = NEW.vehicle_id
+        WHERE claim.status = 'active'
+          AND (claim.spot_id = NEW.spot_id OR existing_vehicle.license_plate = new_vehicle.license_plate)
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS parking_sessions_check_allocation_on_update
+BEFORE UPDATE ON parking_sessions
+WHEN NEW.status IN ('active', 'paid')
+BEGIN
+    SELECT RAISE(ABORT, 'License plate already has an unfinished parking session')
+    WHERE EXISTS (
+        SELECT 1
+        FROM parking_sessions AS claim
+        JOIN vehicles AS existing_vehicle ON existing_vehicle.id = claim.vehicle_id
+        JOIN vehicles AS new_vehicle ON new_vehicle.id = NEW.vehicle_id
+        WHERE claim.status IN ('active', 'paid')
+          AND claim.id <> OLD.id
+          AND existing_vehicle.license_plate = new_vehicle.license_plate
+    );
+
+    SELECT RAISE(ABORT, 'Spot or license plate already has an active reservation')
+    WHERE EXISTS (
+        SELECT 1
+        FROM reservations AS claim
+        JOIN vehicles AS existing_vehicle ON existing_vehicle.id = claim.vehicle_id
+        JOIN vehicles AS new_vehicle ON new_vehicle.id = NEW.vehicle_id
+        WHERE claim.status = 'active'
+          AND (claim.spot_id = NEW.spot_id OR existing_vehicle.license_plate = new_vehicle.license_plate)
+    );
+END;
+
+-- A session can link to a reservation only after it has been consumed.
+CREATE TRIGGER IF NOT EXISTS parking_sessions_check_reservation_on_insert
+BEFORE INSERT ON parking_sessions
+WHEN NEW.reservation_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM reservations
+    WHERE id = NEW.reservation_id AND status = 'used'
+      AND created_at <= NEW.entry_time AND NEW.entry_time < expires_at
+)
+BEGIN
+    SELECT RAISE(ABORT, 'Linked reservation must be used and cover the entry time');
+END;
+
+CREATE TRIGGER IF NOT EXISTS parking_sessions_check_reservation_on_update
+BEFORE UPDATE ON parking_sessions
+WHEN NEW.reservation_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM reservations
+    WHERE id = NEW.reservation_id AND status = 'used'
+      AND created_at <= NEW.entry_time AND NEW.entry_time < expires_at
+)
+BEGIN
+    SELECT RAISE(ABORT, 'Linked reservation must be used and cover the entry time');
+END;
+
+CREATE TRIGGER IF NOT EXISTS reservations_preserve_linked_entry
+BEFORE UPDATE OF status, created_at, expires_at ON reservations
+WHEN EXISTS (
+    SELECT 1 FROM parking_sessions
+    WHERE reservation_id = OLD.id
+      AND (NEW.status <> 'used' OR entry_time < NEW.created_at OR entry_time >= NEW.expires_at)
+)
+BEGIN
+    SELECT RAISE(ABORT, 'Reservation update would invalidate a linked session');
+END;
+
+INSERT INTO parking_spots (spot_number)
+VALUES ('P1'), ('P2'), ('P3'), ('P4')
+ON CONFLICT (spot_number) DO NOTHING;
