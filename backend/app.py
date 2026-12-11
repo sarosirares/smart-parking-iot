@@ -12,10 +12,11 @@ from . import auth, database, vehicles
 
 
 TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "frontend" / "templates"
+STATIC_DIR = TEMPLATE_DIR.parent / "static"
 
 
 def create_app(database_path=database.DEFAULT_DATABASE_PATH):
-    app = Flask(__name__, template_folder=str(TEMPLATE_DIR), static_folder=None)
+    app = Flask(__name__, template_folder=str(TEMPLATE_DIR), static_folder=str(STATIC_DIR))
     app.config.update(
         DATABASE_PATH=Path(database_path),
         SECRET_KEY=os.environ.get("SMART_PARKING_SECRET_KEY") or None,

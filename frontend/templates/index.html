@@ -4,24 +4,68 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Smart Parking</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='parking-map.css') }}">
+    <script defer src="{{ url_for('static', filename='parking-map.js') }}"></script>
 </head>
 <body>
-    <h1>Smart Parking</h1>
-    {% if user %}
-    <p>Signed in as {{ user.username }}</p>
-    <p><a href="{{ url_for('vehicles.index') }}">My vehicles</a></p>
-    <form method="post" action="{{ url_for('auth.logout') }}">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button type="submit">Log out</button>
-    </form>
-    {% elif auth_enabled %}
-    <p><a href="{{ url_for('auth.register') }}">Register</a> · <a href="{{ url_for('auth.login') }}">Log in</a></p>
-    {% endif %}
-    <nav aria-label="Parking information">
-        <ul>
-            <li><a href="{{ url_for('health') }}">Server and database health</a></li>
-            <li><a href="{{ url_for('parking_spots') }}">Parking spots</a></li>
-        </ul>
-    </nav>
+    <main>
+        <header class="page-header">
+            <div>
+                <h1>Smart Parking</h1>
+                <p class="availability" id="availability" role="status">— / 4 available</p>
+            </div>
+            {% if user %}
+            <nav class="account" aria-label="Account">
+                <span>Signed in as {{ user.username }}</span>
+                <a href="{{ url_for('vehicles.index') }}">My vehicles</a>
+                <form method="post" action="{{ url_for('auth.logout') }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <button type="submit">Log out</button>
+                </form>
+            </nav>
+            {% elif auth_enabled %}
+            <nav class="account" aria-label="Account">
+                <a href="{{ url_for('auth.register') }}">Register</a>
+                <a href="{{ url_for('auth.login') }}">Log in</a>
+            </nav>
+            {% endif %}
+        </header>
+
+        <div class="map-card">
+            <svg class="parking-map" viewBox="0 0 840 620" role="group"
+                 aria-label="Parking layout" data-spots-url="{{ url_for('parking_spots') }}">
+                <defs>
+                    <symbol id="car" viewBox="0 0 50 76">
+                        <rect width="50" height="76" rx="13" fill="currentColor"/>
+                        <rect x="7" y="12" width="36" height="18" rx="4" class="car-glass"/>
+                        <rect x="7" y="50" width="36" height="13" rx="3" class="car-glass"/>
+                    </symbol>
+                </defs>
+                <!-- Rectified board geometry. Bay ends align with the start of the right-hand corridor. -->
+                <path class="pavement" d="M28 24 H444 V241 L498 350 V603 H28 Z"/>
+                <path class="pavement" d="M498 241 H816 V560 H498 Z"/>
+                <path class="bicycle-lane" d="M444 132 L498 241 H816 V350 H498 L444 241 Z"/>
+                <path class="markings" d="M498 296 H816 M498 455 H816"/>
+
+                {% for spot, x in [('P1', 32), ('P2', 136), ('P3', 240), ('P4', 344)] %}
+                <g class="spot" data-spot="{{ spot }}" data-status="unknown"
+                   transform="translate({{ x }} 29)" role="button" tabindex="-1"
+                   aria-label="{{ spot }}, unknown" aria-disabled="true" aria-pressed="false">
+                    <rect class="bay" width="96" height="205" rx="12"/>
+                    <text class="spot-number" x="48" y="35" aria-hidden="true">{{ spot }}</text>
+                    <text class="spot-symbol" x="48" y="130" aria-hidden="true">—</text>
+                    <use class="spot-car" href="#car" x="22" y="62" width="52" height="79" aria-hidden="true"/>
+                    <text class="spot-status" x="48" y="180" aria-hidden="true">Unknown</text>
+                </g>
+                {% endfor %}
+            </svg>
+        </div>
+        <p id="map-message" class="map-message" role="status"></p>
+        <noscript><p>Enable JavaScript to see live parking availability.</p></noscript>
+        <nav class="service-links" aria-label="Parking information">
+            <a href="{{ url_for('health') }}">Server and database health</a>
+            <a href="{{ url_for('parking_spots') }}">Parking spots</a>
+        </nav>
+    </main>
 </body>
 </html>
