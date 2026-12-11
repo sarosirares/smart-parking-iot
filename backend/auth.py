@@ -36,7 +36,8 @@ def csrf_token():
     return session["csrf_token"]
 
 
-def _valid_csrf_token():
+def valid_csrf_token():
+    request.max_content_length = 8 * 1024
     submitted = request.form.get("csrf_token", "")
     expected = session.get("csrf_token", "")
     # compare_digest accepts only ASCII strings.
@@ -76,8 +77,7 @@ def create_blueprint(get_db):
         if not current_app.secret_key:
             return _unavailable()
         if request.method == "POST":
-            request.max_content_length = 8 * 1024
-            if not _valid_csrf_token():
+            if not valid_csrf_token():
                 return "Invalid CSRF token", 400
 
     @auth.after_request

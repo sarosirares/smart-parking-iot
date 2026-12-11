@@ -337,6 +337,100 @@ class DatabaseTests(unittest.TestCase):
     def test_concurrent_reservations_for_same_plate_across_accounts(self):
         self.assert_one_concurrent_winner((1, 1, "P1"), (2, 2, "P2"))
 
+    def test_archive_uses_exclusive_expiry_and_leaves_existing_history_valid(self):
+        self.connection.create_function("unixepoch", 0, lambda: int(database.time.time()))
+        self.set_reading("P1", 0)
+        reservation = self.reserve(window=10)
+        with self.assertRaises(database.VehicleConflict):
+            database.archive_vehicle(self.connection, 1, 1)
+        self.clock.return_value = NOW + 10
+        self.assertTrue(database.archive_vehicle(self.connection, 1, 1))
+        self.assertEqual(self.reservation_status(reservation), "active")
+        self.assertEqual(database.expire_reservations(self.connection), 1)
+        self.assertEqual(self.reservation_status(reservation), "expired")
+        with self.assertRaisesRegex(ValueError, "active vehicle"):
+            self.reserve()
+        self.reserve(user_id=2, vehicle_id=2)
+
+    def test_paid_and_active_sessions_block_archive_until_completed(self):
+        session = self.insert_session(1, 1, "P1")
+        for status in ("active", "paid"):
+            self.connection.execute("UPDATE parking_sessions SET status = ? WHERE id = ?", (status, session))
+            with self.assertRaises(database.VehicleConflict):
+                database.archive_vehicle(self.connection, 1, 1)
+        self.connection.execute(
+            "UPDATE parking_sessions SET status = 'completed', exit_time = ? WHERE id = ?",
+            (NOW + 10, session),
+        )
+        self.assertTrue(database.archive_vehicle(self.connection, 1, 1))
+        # Editing a completed record still leaves it a historical allocation.
+        self.connection.execute("UPDATE parking_sessions SET exit_time = ? WHERE id = ?", (NOW + 20, session))
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "Archived vehicle"):
+            self.connection.execute(
+                "UPDATE parking_sessions SET status = 'active', exit_time = NULL WHERE id = ?", (session,)
+            )
+
+    def test_archived_vehicle_cannot_receive_live_allocations_through_sql(self):
+        self.connection.create_function("unixepoch", 0, lambda: NOW)
+        self.assertTrue(database.archive_vehicle(self.connection, 1, 1))
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "Archived vehicle"):
+            self.insert_reservation(1, 1, "P1")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "Archived vehicle"):
+            self.insert_session(1, 1, "P1")
+        prior = self.insert_reservation(1, 1, "P1", "expired")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "Archived vehicle"):
+            self.connection.execute("UPDATE reservations SET status = 'active' WHERE id = ?", (prior,))
+        self.insert_session(1, 1, "P1", "completed")
+        self.insert_reservation(2, 2, "P1")
+
+    def test_concurrent_archive_and_allocation_have_one_winner(self):
+        self.set_reading("P1", 0)
+        for allocation in ("reservation", "session"):
+            with self.subTest(allocation=allocation):
+                start = Barrier(2, timeout=5)
+
+                def archive():
+                    with closing(database.connect(self.path)) as connection:
+                        connection.create_function("unixepoch", 0, lambda: NOW)
+                        start.wait()
+                        try:
+                            return database.archive_vehicle(connection, 1, 1)
+                        except database.VehicleConflict:
+                            return False
+
+                def allocate():
+                    with closing(database.connect(self.path)) as connection:
+                        connection.create_function("unixepoch", 0, lambda: NOW)
+                        start.wait()
+                        if allocation == "reservation":
+                            try:
+                                database.create_reservation(connection, 1, 1, self.spots["P1"], 60)
+                            except ValueError as error:
+                                self.assertIn("active vehicle", str(error))
+                                return False
+                        else:
+                            try:
+                                connection.execute(
+                                    "INSERT INTO parking_sessions (user_id, vehicle_id, spot_id, entry_time, status) "
+                                    "VALUES (1, 1, ?, ?, 'paid')", (self.spots["P1"], NOW)
+                                )
+                            except sqlite3.IntegrityError as error:
+                                self.assertIn("Archived vehicle", str(error))
+                                return False
+                    return True
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    archive_result = pool.submit(archive)
+                    allocation_result = pool.submit(allocate)
+                    archived, allocated = archive_result.result(), allocation_result.result()
+                self.assertNotEqual(archived, allocated)
+                self.assertEqual(self.connection.execute("SELECT is_archived FROM vehicles WHERE id = 1").fetchone()[0],
+                                 int(archived))
+                table = "reservations" if allocation == "reservation" else "parking_sessions"
+                self.assertEqual(self.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], int(allocated))
+                self.connection.execute("DELETE FROM reservations")
+                self.connection.execute("UPDATE vehicles SET is_archived = 0 WHERE id = 1")
+
     def assert_one_concurrent_winner(self, first, second):
         self.set_reading("P1", 0)
         self.set_reading("P2", 0)
@@ -356,6 +450,98 @@ class DatabaseTests(unittest.TestCase):
             self.assertCountEqual([future.result() for future in futures], ["reserved", "conflict"])
         count = self.connection.execute("SELECT COUNT(*) FROM reservations WHERE status = 'active'").fetchone()[0]
         self.assertEqual(count, 1)
+
+
+class VehicleMigrationTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "legacy.sqlite3"
+        self.schema = database.SCHEMA_PATH.read_text(encoding="utf-8")
+        # Build the original DDL before creating the SQLite file. The legacy
+        # vehicles table never has the archive column or its new guards.
+        before, guards_and_seed = self.schema.split("-- Vehicle archive guards.", 1)
+        _, seed = guards_and_seed.split("INSERT INTO parking_spots", 1)
+        legacy_schema = before.replace(
+            "    is_archived INTEGER NOT NULL DEFAULT 0 CHECK (is_archived IN (0, 1)),\n", ""
+        ) + "INSERT INTO parking_spots" + seed
+
+        self.db = database.connect(self.path)
+        self.addCleanup(self.db.close)
+        self.db.executescript(legacy_schema)
+        self.db.executescript("""
+            INSERT INTO users VALUES (7, 'Alice', 'alice@example.test', 'mock', 'user', 100);
+            INSERT INTO vehicles VALUES (9, 7, 'CJ12ABC', 101);
+            INSERT INTO reservations VALUES (10, 7, 9, 1, 102, 110, 'used');
+            INSERT INTO parking_sessions VALUES (11, 7, 9, 1, 10, 103, 120, 'completed');
+            INSERT INTO payments VALUES (12, 11, 250, 115, 125);
+        """)
+        self.assertNotIn("is_archived", self.vehicle_columns())
+        self.before = self.snapshot()
+
+    def vehicle_columns(self):
+        return [row["name"] for row in self.db.execute("PRAGMA table_info(vehicles)")]
+
+    def snapshot(self):
+        statements = (
+            "SELECT * FROM users",
+            "SELECT id, user_id, license_plate, created_at FROM vehicles",
+            "SELECT * FROM parking_spots ORDER BY id",
+            "SELECT * FROM reservations",
+            "SELECT * FROM parking_sessions",
+            "SELECT * FROM payments",
+        )
+        return [[tuple(row) for row in self.db.execute(sql)] for sql in statements]
+
+    def test_legacy_migration_retains_records_and_is_repeatable(self):
+        database.initialize_database(self.path)
+        self.assertEqual(self.snapshot(), self.before)
+        self.assertEqual(self.db.execute("SELECT is_archived FROM vehicles").fetchone()[0], 0)
+        self.assertTrue(database.archive_vehicle(self.db, 7, 9))
+        database.initialize_database(self.path)
+        self.assertEqual(self.db.execute("SELECT is_archived FROM vehicles").fetchone()[0], 1)
+        self.assertEqual(database.add_or_reactivate_vehicle(self.db, 7, "CJ 12 ABC"), 9)
+        self.assertEqual(self.snapshot(), self.before)
+        self.assertEqual(self.db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_fresh_and_migrated_databases_enforce_the_same_archive_rules(self):
+        fresh_path = self.path.with_name("fresh.sqlite3")
+        database.initialize_database(fresh_path)
+        database.initialize_database(self.path)
+        with closing(database.connect(fresh_path)) as fresh:
+            fresh.execute("INSERT INTO users VALUES (7, 'Alice', 'alice@example.test', 'mock', 'user', 100)")
+            fresh.execute(
+                "INSERT INTO vehicles (id, user_id, license_plate, created_at) VALUES (9, 7, 'CJ12ABC', 101)"
+            )
+            for connection in (self.db, fresh):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    connection.execute("UPDATE vehicles SET is_archived = 2 WHERE id = 9")
+                with self.assertRaises(sqlite3.IntegrityError):
+                    connection.execute("UPDATE vehicles SET is_archived = NULL WHERE id = 9")
+                self.assertTrue(database.archive_vehicle(connection, 7, 9))
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "Archived vehicle"):
+                    connection.execute(
+                        "INSERT INTO parking_sessions (user_id, vehicle_id, spot_id, entry_time, status) "
+                        "VALUES (7, 9, 1, 200, 'active')"
+                    )
+
+    def test_failed_migration_rolls_back_column_triggers_and_data_changes(self):
+        bad_schema = self.path.with_name("failing.sql")
+        bad_schema.write_text(
+            self.schema + "\nUPDATE parking_spots SET spot_number = 'Changed' WHERE id = 1;\n"
+            "INSERT INTO missing_test_table VALUES (1);\n",
+            encoding="utf-8",
+        )
+        with patch.object(database, "SCHEMA_PATH", bad_schema):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "missing_test_table"):
+                database.initialize_database(self.path)
+        self.assertNotIn("is_archived", self.vehicle_columns())
+        self.assertEqual(self.snapshot(), self.before)
+        self.assertIsNone(self.db.execute(
+            "SELECT name FROM sqlite_schema WHERE name = 'vehicles_guard_archiving'"
+        ).fetchone())
+        database.initialize_database(self.path)
+        self.assertEqual(self.snapshot(), self.before)
 
 
 if __name__ == "__main__":

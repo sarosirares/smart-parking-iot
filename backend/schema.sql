@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS vehicles (
         AND license_plate NOT GLOB '*[^A-Z0-9]*'
     ),
     created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer'),
+    is_archived INTEGER NOT NULL DEFAULT 0 CHECK (is_archived IN (0, 1)),
     UNIQUE (user_id, license_plate),
     UNIQUE (id, user_id)
 );
@@ -240,6 +241,55 @@ WHEN EXISTS (
 )
 BEGIN
     SELECT RAISE(ABORT, 'Reservation update would invalidate a linked session');
+END;
+
+-- Vehicle archive guards. Expiry is exclusive: expires_at = now is already expired.
+CREATE TRIGGER IF NOT EXISTS vehicles_guard_archiving
+BEFORE UPDATE OF is_archived ON vehicles
+WHEN OLD.is_archived = 0 AND NEW.is_archived = 1 AND (
+    EXISTS (
+        SELECT 1 FROM reservations
+        WHERE vehicle_id = OLD.id AND status = 'active' AND expires_at > unixepoch()
+    )
+    OR EXISTS (
+        SELECT 1 FROM parking_sessions
+        WHERE vehicle_id = OLD.id AND status IN ('active', 'paid')
+    )
+)
+BEGIN
+    SELECT RAISE(ABORT, 'Vehicle has a current allocation');
+END;
+
+CREATE TRIGGER IF NOT EXISTS reservations_guard_archived_vehicle_on_insert
+BEFORE INSERT ON reservations
+WHEN NEW.status = 'active' AND NEW.expires_at > unixepoch()
+    AND EXISTS (SELECT 1 FROM vehicles WHERE id = NEW.vehicle_id AND is_archived = 1)
+BEGIN
+    SELECT RAISE(ABORT, 'Archived vehicle cannot receive an allocation');
+END;
+
+CREATE TRIGGER IF NOT EXISTS reservations_guard_archived_vehicle_on_update
+BEFORE UPDATE OF vehicle_id, status, expires_at ON reservations
+WHEN NEW.status = 'active' AND NEW.expires_at > unixepoch()
+    AND EXISTS (SELECT 1 FROM vehicles WHERE id = NEW.vehicle_id AND is_archived = 1)
+BEGIN
+    SELECT RAISE(ABORT, 'Archived vehicle cannot receive an allocation');
+END;
+
+CREATE TRIGGER IF NOT EXISTS parking_sessions_guard_archived_vehicle_on_insert
+BEFORE INSERT ON parking_sessions
+WHEN NEW.status IN ('active', 'paid')
+    AND EXISTS (SELECT 1 FROM vehicles WHERE id = NEW.vehicle_id AND is_archived = 1)
+BEGIN
+    SELECT RAISE(ABORT, 'Archived vehicle cannot receive an allocation');
+END;
+
+CREATE TRIGGER IF NOT EXISTS parking_sessions_guard_archived_vehicle_on_update
+BEFORE UPDATE OF vehicle_id, status ON parking_sessions
+WHEN NEW.status IN ('active', 'paid')
+    AND EXISTS (SELECT 1 FROM vehicles WHERE id = NEW.vehicle_id AND is_archived = 1)
+BEGIN
+    SELECT RAISE(ABORT, 'Archived vehicle cannot receive an allocation');
 END;
 
 INSERT INTO parking_spots (spot_number)

@@ -26,12 +26,26 @@ def connect(path=DEFAULT_DATABASE_PATH):
 
 
 def initialize_database(path=DEFAULT_DATABASE_PATH):
-    """Create the initial schema and seed spots without replacing existing rows."""
+    """Create or upgrade the database without replacing existing rows."""
     schema = SCHEMA_PATH.read_text(encoding="utf-8")
-    with closing(connect(path)) as connection, connection:
-        # executescript starts from a fresh connection. Keep its DDL and seed
-        # statements in one explicit transaction, rolled back on failure.
-        connection.executescript("BEGIN IMMEDIATE;\n" + schema)
+    with closing(connect(path)) as connection, write_transaction(connection):
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(vehicles)")}
+        if columns and "is_archived" not in columns:
+            connection.execute(
+                "ALTER TABLE vehicles ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0 "
+                "CHECK (is_archived IN (0, 1))"
+            )
+
+        # Execute complete statements individually. executescript would commit
+        # the pending migration before running the schema and its triggers.
+        statement = ""
+        for line in schema.splitlines(keepends=True):
+            statement += line
+            if sqlite3.complete_statement(statement):
+                connection.execute(statement)
+                statement = ""
+        if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise sqlite3.IntegrityError("Database contains invalid foreign key references")
 
 
 def normalize_license_plate(raw_plate):
@@ -43,12 +57,68 @@ def normalize_license_plate(raw_plate):
 
 
 @contextmanager
-def _write_transaction(connection):
+def write_transaction(connection):
     # Take the writer lock before reading availability so concurrent writers
     # cannot both make decisions using the same snapshot.
     connection.execute("BEGIN IMMEDIATE")
     with connection:
         yield
+
+
+class VehicleConflict(ValueError):
+    """The requested change conflicts with the association's current state."""
+
+
+def list_vehicles(connection, user_id, *, include_archived=False):
+    """List the account's selectable vehicles, optionally including archived ones."""
+    return connection.execute(
+        """
+        SELECT id, license_plate, created_at, is_archived FROM vehicles
+        WHERE user_id = ? AND (is_archived = 0 OR ?)
+        ORDER BY is_archived, license_plate
+        """,
+        (user_id, include_archived),
+    ).fetchall()
+
+
+def get_selectable_vehicle(connection, user_id, vehicle_id):
+    """Return an active association only if it belongs to the account."""
+    return connection.execute(
+        "SELECT id, license_plate FROM vehicles WHERE id = ? AND user_id = ? AND is_archived = 0",
+        (vehicle_id, user_id),
+    ).fetchone()
+
+
+def add_or_reactivate_vehicle(connection, user_id, raw_plate):
+    """Save a plate and return its ID, participating in any caller transaction."""
+    plate = normalize_license_plate(raw_plate)
+    row = connection.execute(
+        """
+        INSERT INTO vehicles (user_id, license_plate, created_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT (user_id, license_plate)
+        DO UPDATE SET is_archived = 0 WHERE vehicles.is_archived = 1
+        RETURNING id
+        """,
+        (user_id, plate, int(time.time())),
+    ).fetchone()
+    if row is None:
+        raise VehicleConflict("That plate is already saved to your account.")
+    return row["id"]
+
+
+def archive_vehicle(connection, user_id, vehicle_id):
+    """Archive an owned association, returning whether it exists."""
+    try:
+        row = connection.execute(
+            "UPDATE vehicles SET is_archived = 1 WHERE id = ? AND user_id = ? RETURNING id",
+            (vehicle_id, user_id),
+        ).fetchone()
+    except sqlite3.IntegrityError as error:
+        if str(error) != "Vehicle has a current allocation":
+            raise
+        raise VehicleConflict("This vehicle has a current reservation or parking session.") from None
+    return row is not None
 
 
 def _expire_reservations(connection, now):
@@ -63,7 +133,7 @@ def _expire_reservations(connection, now):
 
 def expire_reservations(connection):
     """Release expired claims and return the number of updated reservations."""
-    with _write_transaction(connection):
+    with write_transaction(connection):
         return _expire_reservations(connection, int(time.time()))
 
 
@@ -72,9 +142,11 @@ def create_reservation(connection, user_id, vehicle_id, spot_id, arrival_window_
     if type(arrival_window_seconds) is not int or arrival_window_seconds <= 0:
         raise ValueError("Arrival window must be a positive number of seconds")
 
-    with _write_transaction(connection):
+    with write_transaction(connection):
         now = int(time.time())
         _expire_reservations(connection, now)
+        if get_selectable_vehicle(connection, user_id, vehicle_id) is None:
+            raise ValueError("Select an active vehicle from your account")
         spot = connection.execute(
             "SELECT is_occupied FROM parking_spots WHERE id = ?", (spot_id,)
         ).fetchone()
@@ -93,7 +165,7 @@ def create_reservation(connection, user_id, vehicle_id, spot_id, arrival_window_
 
 def convert_reservation_to_session(connection, reservation_id, user_id):
     """Consume an unexpired reservation and start its parking session atomically."""
-    with _write_transaction(connection):
+    with write_transaction(connection):
         now = int(time.time())
         _expire_reservations(connection, now)
         # Release the reservation's claim before inserting the session's claim.

@@ -9,6 +9,7 @@
     <h1>Smart Parking</h1>
     {% if user %}
     <p>Signed in as {{ user.username }}</p>
+    <p><a href="{{ url_for('vehicles.index') }}">My vehicles</a></p>
     <form method="post" action="{{ url_for('auth.logout') }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <button type="submit">Log out</button>

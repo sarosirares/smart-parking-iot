@@ -8,7 +8,7 @@ from pathlib import Path
 
 from flask import Flask, g, jsonify, render_template, session
 
-from . import auth, database
+from . import auth, database, vehicles
 
 
 TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "frontend" / "templates"
@@ -49,6 +49,7 @@ def create_app(database_path=database.DEFAULT_DATABASE_PATH):
                 connection.close()
 
     app.register_blueprint(auth.create_blueprint(get_db))
+    app.register_blueprint(vehicles.create_blueprint(get_db))
 
     @app.get("/")
     def index():
