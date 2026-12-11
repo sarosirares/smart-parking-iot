@@ -6,7 +6,7 @@ import time
 
 from flask import Blueprint, current_app, g, jsonify, request
 
-from . import auth, database
+from . import auth, database, payments
 
 
 def arrival_window_seconds(configured):
@@ -49,6 +49,7 @@ def create_blueprint(get_db):
         return jsonify(
             server_now=now,
             reservations=[dict(row) for row in database.list_reservations(connection, user_id, now)],
+            parking_sessions=payments.account_sessions(connection, user_id, now),
             vehicles=[{"id": row["id"], "license_plate": row["license_plate"]}
                       for row in database.list_vehicles(connection, user_id)],
         )

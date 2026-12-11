@@ -8,7 +8,7 @@ from pathlib import Path
 
 from flask import Flask, g, jsonify, render_template, session
 
-from . import auth, database, reservations, vehicles
+from . import auth, database, payments, reservations, vehicles
 
 
 TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "frontend" / "templates"
@@ -29,6 +29,7 @@ def create_app(database_path=database.DEFAULT_DATABASE_PATH):
             os.environ.get("SMART_PARKING_ARRIVAL_WINDOW_SECONDS")
         ),
     )
+    app.config.update(payments.settings())
 
     def get_db(*, writable=False):
         key = "write_db" if writable else "read_db"
@@ -55,6 +56,7 @@ def create_app(database_path=database.DEFAULT_DATABASE_PATH):
     app.register_blueprint(auth.create_blueprint(get_db))
     app.register_blueprint(vehicles.create_blueprint(get_db))
     app.register_blueprint(reservations.create_blueprint(get_db))
+    app.register_blueprint(payments.create_blueprint(get_db))
 
     @app.get("/")
     def index():

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Find &amp; Pay | Smart Parking</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='parking-map.css') }}">
+    <script defer src="{{ url_for('static', filename='find-pay.js') }}"></script>
+</head>
+<body>
+    <main>
+        <header class="page-header">
+            <h1>Find &amp; Pay</h1>
+            <a href="{{ url_for('index') }}">Back to Smart Parking</a>
+        </header>
+        <section class="reservation-panel" aria-label="Find a parking session">
+            <form id="plate-lookup" class="find-pay-form" action="{{ url_for('payments.lookup') }}" method="post">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <label>License plate <input name="license_plate" placeholder="CJ12ABC" required></label>
+                <button type="submit">Find parking session</button>
+            </form>
+            <p id="find-pay-message" role="status"></p>
+            <div id="find-pay-result" hidden>
+                <h2 id="payment-plate"></h2>
+                <p id="payment-duration"></p>
+                <p id="payment-summary"></p>
+                <p id="payment-grace"></p>
+                <form id="plate-payment" action="{{ url_for('payments.pay_by_plate') }}" method="post" hidden>
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="license_plate">
+                    <input type="hidden" name="quote">
+                    <button type="submit">Simulate payment</button>
+                </form>
+            </div>
+            <noscript><p>Enable JavaScript to look up and pay for parking.</p></noscript>
+        </section>
+    </main>
+</body>
+</html>

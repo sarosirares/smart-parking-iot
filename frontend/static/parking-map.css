@@ -173,3 +173,16 @@ a { color: #d0dbe8; }
 .reservation-panel li { margin-block: 8px; }
 .reservation-panel li button { margin-inline-start: 8px; }
 .reservation-panel time { font-variant-numeric: tabular-nums; }
+
+.parking-session-details {
+    display: block;
+    color: #d7dbe2;
+    margin-block: 4px;
+}
+
+.find-pay-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 8px;
+}
