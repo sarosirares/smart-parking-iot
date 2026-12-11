@@ -94,7 +94,7 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(second.execute("PRAGMA foreign_keys").fetchone()[0], 1)
             with self.assertRaises(sqlite3.IntegrityError):
                 second.execute(
-                    "INSERT INTO vehicles (user_id, license_plate, created_at) VALUES (99, 'TEST', ?)",
+                    "INSERT INTO vehicles (user_id, license_plate, created_at) VALUES (99, 'CJ99XYZ', ?)",
                     (NOW,),
                 )
         with self.assertRaises(sqlite3.IntegrityError):
@@ -129,9 +129,53 @@ class DatabaseTests(unittest.TestCase):
                     "INSERT INTO vehicles (user_id, license_plate, created_at) VALUES (1, ?, ?)",
                     (plate, NOW),
                 )
-        for update in ("license_plate = 'NEWPLATE'", "user_id = 2"):
+        for update in ("license_plate = 'CJ03XYZ'", "user_id = 2"):
             with self.subTest(update=update), self.assertRaisesRegex(sqlite3.IntegrityError, "immutable"):
                 self.connection.execute(f"UPDATE vehicles SET {update} WHERE id = 1")
+
+    def test_romanian_plate_formats_in_python_and_sqlite(self):
+        insert = "INSERT INTO vehicles (user_id, license_plate, created_at) VALUES (1, ?, ?)"
+        for raw_plate, normalized in [
+            ("CJ12ABC", "CJ12ABC"),
+            ("CJ 12 ABC", "CJ12ABC"),
+            ("cj12abc", "CJ12ABC"),
+            ("B12ABC", "B12ABC"),
+            ("B123ABC", "B123ABC"),
+            ("b 123 abc", "B123ABC"),
+        ]:
+            with self.subTest(raw_plate=raw_plate):
+                self.assertEqual(database.normalize_license_plate(raw_plate), normalized)
+        for plate in ("CJ12ABC", "B12ABC", "B123ABC"):
+            self.connection.execute(insert, (plate, NOW))
+        for plate in ("CJ12ABCM", "CJ123ABC", "CJ12AB", "HELLO", "12345", "CJ-12-ABC",
+                      "B1ABC", "B1234ABC", "CJ١٢ABC", "CJ12ABC\x00"):
+            with self.subTest(plate=plate):
+                with self.assertRaises(ValueError):
+                    database.normalize_license_plate(plate)
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "Invalid Romanian license plate"):
+                    self.connection.execute(insert, (plate, NOW))
+        for plate in ("CJ 12 ABC", "cj12abc"):
+            with self.subTest(stored_plate=plate), self.assertRaises(sqlite3.IntegrityError):
+                self.connection.execute(insert, (plate, NOW))
+
+    def test_repeat_initialization_installs_plate_trigger_and_preserves_legacy_rows(self):
+        # The previous schema had the same table definition without this trigger.
+        self.connection.execute("DROP TRIGGER vehicles_check_plate_format")
+        legacy_id = self.connection.execute(
+            "INSERT INTO vehicles (user_id, license_plate, created_at) VALUES (1, 'CJ12ABCM', ?)",
+            (NOW,),
+        ).lastrowid
+        reservation = self.insert_reservation(1, legacy_id, "P1")
+        database.initialize_database(self.path)
+        database.initialize_database(self.path)
+        saved = self.connection.execute("SELECT license_plate FROM vehicles WHERE id = ?", (legacy_id,)).fetchone()
+        self.assertEqual(saved["license_plate"], "CJ12ABCM")
+        self.assertEqual(self.reservation_status(reservation), "active")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "Invalid Romanian license plate"):
+            self.connection.execute(
+                "INSERT INTO vehicles (user_id, license_plate, created_at) VALUES (2, 'CJ12ABCM', ?)",
+                (NOW,),
+            )
 
     def test_sensor_check_rejects_partial_or_invalid_readings(self):
         for occupied, updated_at in [(None, NOW), (0, None), (1, None), (2, NOW), (0, "bad")]:

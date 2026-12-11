@@ -84,6 +84,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_active_reservation_per_spot
 CREATE UNIQUE INDEX IF NOT EXISTS one_unfinished_session_per_spot
     ON parking_sessions(spot_id) WHERE status IN ('active', 'paid');
 
+-- A trigger also installs the format rule on databases with the original vehicles table.
+CREATE TRIGGER IF NOT EXISTS vehicles_check_plate_format
+BEFORE INSERT ON vehicles
+WHEN instr(NEW.license_plate, char(0)) <> 0 OR NOT (
+    NEW.license_plate GLOB '[A-Z][A-Z][0-9][0-9][A-Z][A-Z][A-Z]'
+    OR NEW.license_plate GLOB 'B[0-9][0-9][A-Z][A-Z][A-Z]'
+    OR NEW.license_plate GLOB 'B[0-9][0-9][0-9][A-Z][A-Z][A-Z]'
+)
+BEGIN
+    SELECT RAISE(ABORT, 'Invalid Romanian license plate format');
+END;
+
 -- A saved plate and its account identify the vehicle in current and historical rows.
 CREATE TRIGGER IF NOT EXISTS preserve_vehicle_identity
 BEFORE UPDATE OF user_id, license_plate ON vehicles

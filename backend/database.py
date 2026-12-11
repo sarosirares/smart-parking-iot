@@ -35,10 +35,10 @@ def initialize_database(path=DEFAULT_DATABASE_PATH):
 
 
 def normalize_license_plate(raw_plate):
-    """Remove whitespace, validate ASCII letters and digits, and uppercase."""
+    """Normalize a Romanian county or Bucharest registration number."""
     compact_plate = "".join(raw_plate.split())
-    if not re.fullmatch(r"[A-Za-z0-9]+", compact_plate):
-        raise ValueError("License plate must contain ASCII letters and digits")
+    if not re.fullmatch(r"(?:[A-Za-z]{2}[0-9]{2}|[Bb][0-9]{2,3})[A-Za-z]{3}", compact_plate):
+        raise ValueError("License plate must match CJ12ABC, B12ABC, or B123ABC format")
     return compact_plate.upper()
 
 
