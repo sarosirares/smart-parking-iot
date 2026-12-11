@@ -92,10 +92,13 @@ def create_app(database_path=database.DEFAULT_DATABASE_PATH):
                 SELECT p.id, p.spot_number, p.is_occupied, p.updated_at,
                        EXISTS (
                            SELECT 1 FROM reservations AS r
-                           WHERE r.spot_id = p.id AND r.status = 'active' AND r.expires_at > ?
+                           WHERE r.spot_id = p.id AND r.status = 'active' AND r.expires_at > ?1
                        ) OR EXISTS (
                            SELECT 1 FROM parking_sessions AS s
                            WHERE s.spot_id = p.id AND s.status IN ('active', 'paid')
+                       ) OR EXISTS (
+                           SELECT 1 FROM entry_authorizations AS a
+                           WHERE a.spot_id = p.id AND a.closed_at IS NULL AND a.expires_at > ?1
                        ) AS is_allocated
                 FROM parking_spots AS p
                 ORDER BY p.spot_number

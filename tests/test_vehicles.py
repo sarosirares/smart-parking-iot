@@ -88,8 +88,8 @@ class VehicleRouteTests(unittest.TestCase):
     def test_archiving_with_an_unfinished_session_returns_conflict(self):
         self.add(self.alice, "CJ12ABC")
         self.db.execute(
-            "INSERT INTO parking_sessions (user_id, vehicle_id, spot_id, entry_time, status) "
-            "VALUES (1, 1, 1, 10, 'paid')"
+            "INSERT INTO parking_sessions (user_id, vehicle_id, spot_id, entry_time, status, license_plate) "
+            "VALUES (1, 1, 1, 10, 'paid', 'CJ12ABC')"
         )
         self.assertEqual(self.archive(self.alice, 1).status_code, 409)
         self.assertIsNotNone(database.get_selectable_vehicle(self.db, 1, 1))

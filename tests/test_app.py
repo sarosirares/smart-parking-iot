@@ -128,8 +128,8 @@ class AppTests(unittest.TestCase):
             status = allocation.removesuffix("_session")
             self.db.execute(
                 """
-                INSERT INTO parking_sessions (user_id, vehicle_id, spot_id, entry_time, exit_time, status)
-                VALUES (1, 1, 1, ?, ?, ?)
+                INSERT INTO parking_sessions (user_id, vehicle_id, spot_id, entry_time, exit_time, status, license_plate)
+                VALUES (1, 1, 1, ?, ?, ?, 'CJ12ABC')
                 """,
                 (NOW - 60, NOW if status == "completed" else None, status),
             )

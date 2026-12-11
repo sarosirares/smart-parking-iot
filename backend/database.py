@@ -27,25 +27,88 @@ def connect(path=DEFAULT_DATABASE_PATH):
 
 def initialize_database(path=DEFAULT_DATABASE_PATH):
     """Create or upgrade the database without replacing existing rows."""
-    schema = SCHEMA_PATH.read_text(encoding="utf-8")
-    with closing(connect(path)) as connection, write_transaction(connection):
-        columns = {row["name"] for row in connection.execute("PRAGMA table_info(vehicles)")}
-        if columns and "is_archived" not in columns:
-            connection.execute(
-                "ALTER TABLE vehicles ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0 "
-                "CHECK (is_archived IN (0, 1))"
-            )
+    schema = tuple(_schema_statements(SCHEMA_PATH.read_text(encoding="utf-8")))
+    with closing(connect(path)) as connection:
+        rebuild = _needs_session_rebuild(connection)
+        if rebuild:
+            connection.execute("PRAGMA foreign_keys = OFF")
+        try:
+            with write_transaction(connection):
+                _initialize_schema(connection, schema, rebuild)
+        finally:
+            if rebuild:
+                connection.execute("PRAGMA foreign_keys = ON")
 
-        # Execute complete statements individually. executescript would commit
-        # the pending migration before running the schema and its triggers.
-        statement = ""
-        for line in schema.splitlines(keepends=True):
-            statement += line
-            if sqlite3.complete_statement(statement):
-                connection.execute(statement)
-                statement = ""
-        if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
-            raise sqlite3.IntegrityError("Database contains invalid foreign key references")
+
+def _needs_session_rebuild(connection):
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(parking_sessions)")}
+    return bool(columns) and "license_plate" not in columns
+
+
+def _schema_statements(schema):
+    # Execute statements individually because executescript would commit a
+    # pending migration. complete_statement keeps trigger bodies intact.
+    statement = ""
+    for line in schema.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            yield statement
+            statement = ""
+    if statement.strip():
+        raise sqlite3.OperationalError("Incomplete SQL schema statement")
+
+
+def _initialize_schema(connection, schema, rebuild):
+    if _needs_session_rebuild(connection):
+        if not rebuild:
+            raise sqlite3.OperationalError("Parking session schema changed during initialization")
+        _rebuild_parking_sessions(connection, schema)
+
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(vehicles)")}
+    if columns and "is_archived" not in columns:
+        connection.execute(
+            "ALTER TABLE vehicles ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0 "
+            "CHECK (is_archived IN (0, 1))"
+        )
+    for statement in schema:
+        connection.execute(statement)
+    if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise sqlite3.IntegrityError("Database contains invalid foreign key references")
+
+
+def _rebuild_parking_sessions(connection, schema):
+    # Drop dependent triggers before replacing the table. The canonical schema
+    # below recreates them after the new table has its final name.
+    trigger_names = {
+        match[1] for statement in schema
+        if (match := re.search(r"^CREATE TRIGGER IF NOT EXISTS (\w+)", statement, re.MULTILINE))
+    }
+    dependent = connection.execute(
+        """
+        SELECT name FROM sqlite_schema WHERE type = 'trigger'
+          AND (tbl_name = 'parking_sessions' OR instr(lower(sql), 'parking_sessions') > 0)
+        """
+    ).fetchall()
+    for row in dependent:
+        name = row["name"]
+        if name not in trigger_names:
+            raise sqlite3.OperationalError("Unexpected trigger depends on parking_sessions")
+        connection.execute(f'DROP TRIGGER "{name}"')
+
+    prefix = "CREATE TABLE IF NOT EXISTS parking_sessions ("
+    definition = next(statement for statement in schema if prefix in statement)
+    connection.execute(definition.replace(prefix, "CREATE TABLE new_parking_sessions (", 1))
+    connection.execute(
+        """
+        INSERT INTO new_parking_sessions
+            (id, user_id, vehicle_id, license_plate, spot_id, reservation_id, entry_time, exit_time, status)
+        SELECT s.id, s.user_id, s.vehicle_id, v.license_plate, s.spot_id,
+               s.reservation_id, s.entry_time, s.exit_time, s.status
+        FROM parking_sessions AS s LEFT JOIN vehicles AS v ON v.id = s.vehicle_id
+        """
+    )
+    connection.execute("DROP TABLE parking_sessions")
+    connection.execute("ALTER TABLE new_parking_sessions RENAME TO parking_sessions")
 
 
 def normalize_license_plate(raw_plate):
@@ -182,13 +245,18 @@ def _insert_reservation(connection, user_id, vehicle_id, spot_id, now, arrival_w
         raise ReservationConflict("Parking spot must have a confirmed free reading")
 
     # The indexes and triggers check logical availability inside the write lock.
-    return connection.execute(
-        """
-        INSERT INTO reservations (user_id, vehicle_id, spot_id, created_at, expires_at, status)
-        VALUES (?, ?, ?, ?, ?, 'active')
-        """,
-        (user_id, vehicle_id, spot_id, now, now + arrival_window_seconds),
-    ).lastrowid
+    try:
+        return connection.execute(
+            """
+            INSERT INTO reservations (user_id, vehicle_id, spot_id, created_at, expires_at, status)
+            VALUES (?, ?, ?, ?, ?, 'active')
+            """,
+            (user_id, vehicle_id, spot_id, now, now + arrival_window_seconds),
+        ).lastrowid
+    except sqlite3.IntegrityError as error:
+        if str(error) == "Spot or license plate already has a live entry authorization":
+            raise ReservationConflict("The spot or license plate has a live entry authorization.") from None
+        raise
 
 
 def list_reservations(connection, user_id, now):
@@ -216,45 +284,30 @@ def cancel_reservation(connection, user_id, reservation_id):
             """
             UPDATE reservations SET status = 'cancelled'
             WHERE id = ? AND user_id = ? AND status = 'active' AND expires_at > ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM entry_authorizations AS a WHERE a.reservation_id = reservations.id
+                    AND a.closed_at IS NULL AND a.expires_at > ?
+              )
             """,
-            (reservation_id, user_id, now),
+            (reservation_id, user_id, now, now),
         )
         if result.rowcount:
             return True
         owned = connection.execute(
-            "SELECT 1 FROM reservations WHERE id = ? AND user_id = ?", (reservation_id, user_id)
+            "SELECT status, expires_at FROM reservations WHERE id = ? AND user_id = ?", (reservation_id, user_id)
         ).fetchone()
         if owned:
+            if owned["status"] == "active" and owned["expires_at"] > now:
+                raise ReservationConflict("This reservation has a live entry authorization.")
             raise ReservationConflict("This reservation is no longer active.")
         return False
 
 
-def convert_reservation_to_session(connection, reservation_id, user_id):
-    """Consume an unexpired reservation and start its parking session atomically."""
-    with write_transaction(connection):
-        now = int(time.time())
-        _expire_reservations(connection, now)
-        # Release the reservation's claim before inserting the session's claim.
-        # If insertion fails, the transaction restores the original reservation.
-        updated = connection.execute(
-            """
-            UPDATE reservations SET status = 'used'
-            WHERE id = ? AND user_id = ? AND status = 'active'
-              AND created_at <= ? AND expires_at > ?
-            """,
-            (reservation_id, user_id, now, now),
-        )
-        if updated.rowcount != 1:
-            raise ValueError("No matching active reservation within its arrival window")
+def convert_reservation_to_session(connection, reservation_id, user_id, *, authorization_id=None):
+    """Confirm an owned reservation using the same authorization as guest entry."""
+    from .parking_sessions import confirm_reserved_entry
 
-        return connection.execute(
-            """
-            INSERT INTO parking_sessions (user_id, vehicle_id, spot_id, reservation_id, entry_time, status)
-            SELECT user_id, vehicle_id, spot_id, id, ?, 'active'
-            FROM reservations WHERE id = ?
-            """,
-            (now, reservation_id),
-        ).lastrowid
+    return confirm_reserved_entry(connection, reservation_id, user_id, authorization_id)
 
 
 if __name__ == "__main__":

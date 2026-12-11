@@ -121,8 +121,8 @@ class ReservationTests(unittest.TestCase):
         self.db.execute("UPDATE parking_spots SET is_occupied = NULL, updated_at = NULL WHERE id = 1")
         self.db.execute("UPDATE parking_spots SET is_occupied = 1 WHERE id = 2")
         self.db.execute(
-            "INSERT INTO parking_sessions (user_id, vehicle_id, spot_id, entry_time, status) "
-            "VALUES (2, 3, 3, 10, 'paid')"
+            "INSERT INTO parking_sessions (user_id, vehicle_id, spot_id, entry_time, status, license_plate) "
+            "VALUES (2, 3, 3, 10, 'paid', 'B123XYZ')"
         )
         for spot in ("P1", "P2", "P3"):
             with self.subTest(spot=spot):

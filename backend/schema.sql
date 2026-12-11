@@ -52,8 +52,15 @@ CREATE TABLE IF NOT EXISTS reservations (
 
 CREATE TABLE IF NOT EXISTS parking_sessions (
     id INTEGER PRIMARY KEY,
-    user_id INTEGER NOT NULL,
-    vehicle_id INTEGER NOT NULL,
+    user_id INTEGER,
+    vehicle_id INTEGER,
+    license_plate TEXT NOT NULL CHECK (
+        instr(license_plate, char(0)) = 0 AND (
+            license_plate GLOB '[A-Z][A-Z][0-9][0-9][A-Z][A-Z][A-Z]'
+            OR license_plate GLOB 'B[0-9][0-9][A-Z][A-Z][A-Z]'
+            OR license_plate GLOB 'B[0-9][0-9][0-9][A-Z][A-Z][A-Z]'
+        )
+    ),
     spot_id INTEGER NOT NULL REFERENCES parking_spots(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
     reservation_id INTEGER UNIQUE,
     entry_time INTEGER NOT NULL CHECK (typeof(entry_time) = 'integer'),
@@ -63,8 +70,12 @@ CREATE TABLE IF NOT EXISTS parking_sessions (
         (status IN ('active', 'paid') AND exit_time IS NULL)
         OR (status = 'completed' AND typeof(exit_time) = 'integer' AND exit_time >= entry_time)
     ),
-    FOREIGN KEY (vehicle_id, user_id)
-        REFERENCES vehicles(id, user_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    CHECK (
+        (user_id IS NULL AND vehicle_id IS NULL AND reservation_id IS NULL)
+        OR (user_id IS NOT NULL AND vehicle_id IS NOT NULL)
+    ),
+    FOREIGN KEY (vehicle_id, user_id, license_plate)
+        REFERENCES vehicles(id, user_id, license_plate) ON UPDATE RESTRICT ON DELETE RESTRICT,
     -- A linked reservation must match the session's account, vehicle and spot.
     FOREIGN KEY (reservation_id, user_id, vehicle_id, spot_id)
         REFERENCES reservations(id, user_id, vehicle_id, spot_id)
@@ -125,10 +136,16 @@ BEGIN
     WHERE EXISTS (
         SELECT 1
         FROM parking_sessions AS claim
-        JOIN vehicles AS existing_vehicle ON existing_vehicle.id = claim.vehicle_id
         JOIN vehicles AS new_vehicle ON new_vehicle.id = NEW.vehicle_id
         WHERE claim.status IN ('active', 'paid')
-          AND (claim.spot_id = NEW.spot_id OR existing_vehicle.license_plate = new_vehicle.license_plate)
+          AND (claim.spot_id = NEW.spot_id OR claim.license_plate = new_vehicle.license_plate)
+    );
+
+    SELECT RAISE(ABORT, 'Spot or license plate already has a live entry authorization')
+    WHERE EXISTS (
+        SELECT 1 FROM entry_authorizations AS a JOIN vehicles AS v ON v.id = NEW.vehicle_id
+        WHERE a.closed_at IS NULL AND a.expires_at > unixepoch()
+          AND (a.spot_id = NEW.spot_id OR a.license_plate = v.license_plate)
     );
 END;
 
@@ -151,10 +168,16 @@ BEGIN
     WHERE EXISTS (
         SELECT 1
         FROM parking_sessions AS claim
-        JOIN vehicles AS existing_vehicle ON existing_vehicle.id = claim.vehicle_id
         JOIN vehicles AS new_vehicle ON new_vehicle.id = NEW.vehicle_id
         WHERE claim.status IN ('active', 'paid')
-          AND (claim.spot_id = NEW.spot_id OR existing_vehicle.license_plate = new_vehicle.license_plate)
+          AND (claim.spot_id = NEW.spot_id OR claim.license_plate = new_vehicle.license_plate)
+    );
+
+    SELECT RAISE(ABORT, 'Spot or license plate already has a live entry authorization')
+    WHERE EXISTS (
+        SELECT 1 FROM entry_authorizations AS a JOIN vehicles AS v ON v.id = NEW.vehicle_id
+        WHERE a.closed_at IS NULL AND a.expires_at > unixepoch() AND a.reservation_id IS NOT NEW.id
+          AND (a.spot_id = NEW.spot_id OR a.license_plate = v.license_plate)
     );
 END;
 
@@ -162,24 +185,19 @@ CREATE TRIGGER IF NOT EXISTS parking_sessions_check_allocation_on_insert
 BEFORE INSERT ON parking_sessions
 WHEN NEW.status IN ('active', 'paid')
 BEGIN
-    SELECT RAISE(ABORT, 'License plate already has an unfinished parking session')
-    WHERE EXISTS (
-        SELECT 1
-        FROM parking_sessions AS claim
-        JOIN vehicles AS existing_vehicle ON existing_vehicle.id = claim.vehicle_id
-        JOIN vehicles AS new_vehicle ON new_vehicle.id = NEW.vehicle_id
-        WHERE claim.status IN ('active', 'paid')
-          AND existing_vehicle.license_plate = new_vehicle.license_plate
-    );
-
     SELECT RAISE(ABORT, 'Spot or license plate already has an active reservation')
     WHERE EXISTS (
         SELECT 1
         FROM reservations AS claim
-        JOIN vehicles AS existing_vehicle ON existing_vehicle.id = claim.vehicle_id
-        JOIN vehicles AS new_vehicle ON new_vehicle.id = NEW.vehicle_id
+        JOIN vehicles AS v ON v.id = claim.vehicle_id
         WHERE claim.status = 'active'
-          AND (claim.spot_id = NEW.spot_id OR existing_vehicle.license_plate = new_vehicle.license_plate)
+          AND (claim.spot_id = NEW.spot_id OR v.license_plate = NEW.license_plate)
+    );
+
+    SELECT RAISE(ABORT, 'Spot or license plate already has a live entry authorization')
+    WHERE EXISTS (
+        SELECT 1 FROM entry_authorizations AS a WHERE a.closed_at IS NULL AND a.expires_at > unixepoch()
+          AND (a.spot_id = NEW.spot_id OR a.license_plate = NEW.license_plate)
     );
 END;
 
@@ -187,25 +205,19 @@ CREATE TRIGGER IF NOT EXISTS parking_sessions_check_allocation_on_update
 BEFORE UPDATE ON parking_sessions
 WHEN NEW.status IN ('active', 'paid')
 BEGIN
-    SELECT RAISE(ABORT, 'License plate already has an unfinished parking session')
-    WHERE EXISTS (
-        SELECT 1
-        FROM parking_sessions AS claim
-        JOIN vehicles AS existing_vehicle ON existing_vehicle.id = claim.vehicle_id
-        JOIN vehicles AS new_vehicle ON new_vehicle.id = NEW.vehicle_id
-        WHERE claim.status IN ('active', 'paid')
-          AND claim.id <> OLD.id
-          AND existing_vehicle.license_plate = new_vehicle.license_plate
-    );
-
     SELECT RAISE(ABORT, 'Spot or license plate already has an active reservation')
     WHERE EXISTS (
         SELECT 1
         FROM reservations AS claim
-        JOIN vehicles AS existing_vehicle ON existing_vehicle.id = claim.vehicle_id
-        JOIN vehicles AS new_vehicle ON new_vehicle.id = NEW.vehicle_id
+        JOIN vehicles AS v ON v.id = claim.vehicle_id
         WHERE claim.status = 'active'
-          AND (claim.spot_id = NEW.spot_id OR existing_vehicle.license_plate = new_vehicle.license_plate)
+          AND (claim.spot_id = NEW.spot_id OR v.license_plate = NEW.license_plate)
+    );
+
+    SELECT RAISE(ABORT, 'Spot or license plate already has a live entry authorization')
+    WHERE EXISTS (
+        SELECT 1 FROM entry_authorizations AS a WHERE a.closed_at IS NULL AND a.expires_at > unixepoch()
+          AND (a.spot_id = NEW.spot_id OR a.license_plate = NEW.license_plate)
     );
 END;
 
@@ -290,6 +302,94 @@ WHEN NEW.status IN ('active', 'paid')
     AND EXISTS (SELECT 1 FROM vehicles WHERE id = NEW.vehicle_id AND is_archived = 1)
 BEGIN
     SELECT RAISE(ABORT, 'Archived vehicle cannot receive an allocation');
+END;
+
+-- Session plate identity and entry authorization holds.
+CREATE UNIQUE INDEX IF NOT EXISTS vehicles_session_identity
+    ON vehicles(id, user_id, license_plate);
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_unfinished_session_per_plate
+    ON parking_sessions(license_plate) WHERE status IN ('active', 'paid');
+
+CREATE TABLE IF NOT EXISTS entry_authorizations (
+    id TEXT NOT NULL PRIMARY KEY,
+    license_plate TEXT NOT NULL CHECK (
+        instr(license_plate, char(0)) = 0 AND (
+            license_plate GLOB '[A-Z][A-Z][0-9][0-9][A-Z][A-Z][A-Z]'
+            OR license_plate GLOB 'B[0-9][0-9][A-Z][A-Z][A-Z]'
+            OR license_plate GLOB 'B[0-9][0-9][0-9][A-Z][A-Z][A-Z]'
+        )
+    ),
+    spot_id INTEGER NOT NULL REFERENCES parking_spots(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    reservation_id INTEGER REFERENCES reservations(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    issued_at INTEGER NOT NULL CHECK (typeof(issued_at) = 'integer'),
+    expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at > issued_at),
+    closed_at INTEGER CHECK (closed_at IS NULL OR (typeof(closed_at) = 'integer' AND closed_at >= issued_at)),
+    session_id INTEGER UNIQUE REFERENCES parking_sessions(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    CHECK (session_id IS NULL OR closed_at IS NOT NULL)
+);
+
+-- Expired holds are closed before issuing a new one. Reads use expires_at directly.
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_authorization_per_plate
+    ON entry_authorizations(license_plate) WHERE closed_at IS NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_authorization_per_spot
+    ON entry_authorizations(spot_id) WHERE closed_at IS NULL;
+
+CREATE TRIGGER IF NOT EXISTS entry_authorizations_check_allocation
+BEFORE INSERT ON entry_authorizations
+WHEN NEW.closed_at IS NULL
+BEGIN
+    SELECT RAISE(ABORT, 'Entry authorization needs a confirmed free spot')
+    WHERE NOT EXISTS (SELECT 1 FROM parking_spots WHERE id = NEW.spot_id AND is_occupied = 0);
+
+    SELECT RAISE(ABORT, 'Entry authorization does not match a valid reservation')
+    WHERE NEW.reservation_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM reservations AS r JOIN vehicles AS v ON v.id = r.vehicle_id
+        WHERE r.id = NEW.reservation_id AND r.spot_id = NEW.spot_id AND v.license_plate = NEW.license_plate
+          AND r.status = 'active' AND r.created_at <= NEW.issued_at AND r.expires_at >= NEW.expires_at
+          AND v.is_archived = 0
+    );
+
+    SELECT RAISE(ABORT, 'Spot or license plate already has an allocation')
+    WHERE EXISTS (
+        SELECT 1 FROM reservations AS r JOIN vehicles AS v ON v.id = r.vehicle_id
+        WHERE r.status = 'active' AND r.expires_at > unixepoch()
+          AND r.id IS NOT NEW.reservation_id
+          AND (r.spot_id = NEW.spot_id OR v.license_plate = NEW.license_plate)
+    ) OR EXISTS (
+        SELECT 1 FROM parking_sessions AS s WHERE s.status IN ('active', 'paid')
+          AND (s.spot_id = NEW.spot_id OR s.license_plate = NEW.license_plate)
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS reservations_protect_live_authorization
+BEFORE UPDATE OF id, user_id, vehicle_id, spot_id, status, created_at, expires_at ON reservations
+WHEN (NEW.id IS NOT OLD.id OR NEW.user_id IS NOT OLD.user_id OR NEW.vehicle_id IS NOT OLD.vehicle_id
+      OR NEW.spot_id IS NOT OLD.spot_id OR NEW.status IS NOT OLD.status
+      OR NEW.created_at IS NOT OLD.created_at OR NEW.expires_at IS NOT OLD.expires_at)
+    AND EXISTS (
+        SELECT 1 FROM entry_authorizations AS a WHERE a.reservation_id = OLD.id
+          AND a.closed_at IS NULL AND a.expires_at > unixepoch()
+    )
+BEGIN
+    SELECT RAISE(ABORT, 'Reservation has a live entry authorization');
+END;
+
+CREATE TRIGGER IF NOT EXISTS entry_authorizations_preserve_identity
+BEFORE UPDATE ON entry_authorizations
+WHEN NEW.id IS NOT OLD.id OR NEW.license_plate IS NOT OLD.license_plate OR NEW.spot_id IS NOT OLD.spot_id
+    OR NEW.reservation_id IS NOT OLD.reservation_id OR NEW.issued_at IS NOT OLD.issued_at
+    OR NEW.expires_at IS NOT OLD.expires_at
+    OR (OLD.closed_at IS NOT NULL AND NEW.closed_at IS NOT OLD.closed_at)
+    OR (OLD.session_id IS NOT NULL AND NEW.session_id IS NOT OLD.session_id)
+    OR (NEW.session_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM parking_sessions AS s WHERE s.id = NEW.session_id AND s.spot_id = NEW.spot_id
+          AND s.license_plate = NEW.license_plate AND s.reservation_id IS NEW.reservation_id
+          AND NEW.issued_at <= s.entry_time AND s.entry_time < NEW.expires_at
+    ))
+BEGIN
+    SELECT RAISE(ABORT, 'Invalid entry authorization update');
 END;
 
 INSERT INTO parking_spots (spot_number)
