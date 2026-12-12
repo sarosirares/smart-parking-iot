@@ -715,8 +715,6 @@ for (const btn of tabButtons) {
 }
 
 // --- Static Form & Control Handlers ---
-document.querySelector("#refresh-now").addEventListener("click", () => refreshOverview());
-
 for (const btn of document.querySelectorAll("[data-hw-cmd]")) {
     btn.addEventListener("click", () => {
         const command = btn.dataset.hwCmd;
