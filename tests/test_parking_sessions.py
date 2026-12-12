@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from backend import database, parking_sessions as sessions
 from backend.app import create_app
+from backend.payments import account_sessions
 from test_database import PREVIOUS_SESSION_SCHEMA
 
 
@@ -46,7 +47,7 @@ class ParkingSessionTests(unittest.TestCase):
         )
 
     def reserve(self, spot_id=1, window=900):
-        return database.create_reservation(self.db, 1, 1, spot_id, window)
+        return database.reserve_for_account(self.db, 1, f"P{spot_id}", window, vehicle_id=1)
 
     def test_guest_sessions_ignore_zero_one_or_multiple_account_associations(self):
         self.free_spots(1, 2, 3)
@@ -59,8 +60,9 @@ class ParkingSessionTests(unittest.TestCase):
                 self.assertEqual((session["id"], session["license_plate"]), (session_id, expected))
                 self.assertEqual([session[field] for field in ("user_id", "vehicle_id", "reservation_id")],
                                  [None, None, None])
-        self.assertEqual(sessions.list_account_sessions(self.db, 1), [])
-        self.assertEqual(sessions.list_account_sessions(self.db, 2), [])
+        with create_app(self.path).app_context():
+            self.assertEqual(account_sessions(self.db, 1, self.clock.return_value), [])
+            self.assertEqual(account_sessions(self.db, 2, self.clock.return_value), [])
         self.assertTrue(database.archive_vehicle(self.db, 1, 1))
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM vehicles").fetchone()[0], 3)
 
@@ -131,17 +133,19 @@ class ParkingSessionTests(unittest.TestCase):
         hold = sessions.authorize_entry(self.db, "CJ12ABC")
         self.assertEqual((hold["spot_id"], hold["reservation_id"], hold["expires_at"]), (3, reservation_id, NOW + 7))
         with self.assertRaises(sessions.EntryConflict):
-            database.convert_reservation_to_session(self.db, reservation_id, 1)
+            sessions.confirm_reserved_entry(self.db, reservation_id, 1, None)
         with self.assertRaisesRegex(database.ReservationConflict, "live entry authorization"):
             database.cancel_reservation(self.db, 1, reservation_id)
         self.assertFalse(database.cancel_reservation(self.db, 2, reservation_id))
         self.clock.return_value += 6
         session_id = sessions.confirm_entry(self.db, hold["id"])
         self.assertEqual(self.db.execute("SELECT status FROM reservations").fetchone()[0], "used")
-        self.assertEqual([row["id"] for row in sessions.list_account_sessions(self.db, 1)], [session_id])
-        self.assertEqual(sessions.list_account_sessions(self.db, 2), [])
+        with create_app(self.path).app_context():
+            owned = account_sessions(self.db, 1, self.clock.return_value)
+            self.assertEqual([row["id"] for row in owned], [session_id])
+            self.assertEqual(account_sessions(self.db, 2, self.clock.return_value), [])
         self.clock.return_value += 10
-        self.assertEqual(database.convert_reservation_to_session(
+        self.assertEqual(sessions.confirm_reserved_entry(
             self.db, reservation_id, 1, authorization_id=hold["id"]
         ), session_id)
 
@@ -177,7 +181,7 @@ class ParkingSessionTests(unittest.TestCase):
         for vehicle_id, spot_id, plate in ((3, 1, "B123XYZ"), (2, 2, "CJ12ABC")):
             with self.subTest(spot=spot_id):
                 with self.assertRaisesRegex(database.ReservationConflict, "live entry authorization"):
-                    database.create_reservation(self.db, 2, vehicle_id, spot_id, 60)
+                    database.reserve_for_account(self.db, 2, f"P{spot_id}", 60, vehicle_id=vehicle_id)
                 with self.assertRaisesRegex(sqlite3.IntegrityError, "live entry authorization"):
                     self.db.execute(
                         "INSERT INTO parking_sessions (license_plate, spot_id, entry_time, status) VALUES (?, ?, ?, 'active')",
@@ -185,7 +189,7 @@ class ParkingSessionTests(unittest.TestCase):
                     )
         sessions.confirm_entry(self.db, hold["id"])
         with self.assertRaisesRegex(sqlite3.IntegrityError, "unfinished parking session"):
-            database.create_reservation(self.db, 2, 2, 2, 60)
+            database.reserve_for_account(self.db, 2, "P2", 60, vehicle_id=2)
 
     def test_session_plate_and_owner_constraints(self):
         for user, vehicle, plate in (
@@ -200,7 +204,7 @@ class ParkingSessionTests(unittest.TestCase):
         self.free_spots(1)
         reservation = self.reserve()
         with self.assertRaises(ValueError):
-            database.convert_reservation_to_session(self.db, reservation, 1)
+            sessions.confirm_reserved_entry(self.db, reservation, 1, None)
 
     def test_confirmation_failure_rolls_back_hold_and_reservation(self):
         self.free_spots(1)
@@ -259,7 +263,7 @@ class ParkingSessionTests(unittest.TestCase):
                     if guest:
                         sessions.authorize_entry(connection, "B12ABC")
                     else:
-                        database.create_reservation(connection, 1, 1, 1, 60)
+                        database.reserve_for_account(connection, 1, "P1", 60, vehicle_id=1)
                 except (sessions.EntryConflict, database.ReservationConflict):
                     return False
                 return True

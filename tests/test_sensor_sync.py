@@ -364,6 +364,36 @@ class SerialMonitorTests(unittest.TestCase):
         self.assertNotIn({"P1": False}, updates)
         self.assertEqual(updates[-1], UNKNOWN_SPOTS)
 
+    def test_worker_keeps_mega_running_when_uno_is_absent_at_startup(self):
+        stop = Event()
+        updates = []
+
+        def respond(command):
+            if command == "PING":
+                return [b"PONG\n"]
+            if command.startswith("STATE "):
+                return [snapshot(command, "0 0 0 0")]
+            return [b"OK LCD\n", b"EVT SPOT 0 1\n"]
+
+        def publish(readings):
+            updates.append(readings)
+            if readings == {"P1": True}:
+                stop.set()
+
+        mega = FakeSerial(respond)
+        open_mega = Mock(return_value=mega)
+        open_uno = Mock(side_effect=FileNotFoundError("Uno unplugged"))
+        with self.assertLogs("hardware.arduino_bridge", level="WARNING"):
+            run_worker(
+                open_mega, publish, stop, boot_delay=0, snapshot_interval=2, reply_timeout=1,
+                retry_interval=1, retry_max=1, open_led_port=open_uno,
+                read_statuses=lambda: [{"spot_number": "P1", "status": "available"}],
+            )
+        open_mega.assert_called_once()
+        open_uno.assert_called_once()
+        self.assertIn("LCD Smart Parking|1 / 4 available", mega.commands)
+        self.assertIn({"P1": True}, updates)
+
 
 class SensorDatabaseTests(unittest.TestCase):
     def setUp(self):
@@ -416,7 +446,7 @@ class SensorDatabaseTests(unittest.TestCase):
 
     def test_indicator_source_matches_web_and_releases_expired_reservations(self):
         publish_readings(self.db, {"P1": False, "P2": True, "P4": False})
-        database.create_reservation(self.db, 1, 1, 1, 4)
+        database.reserve_for_account(self.db, 1, "P1", 4, vehicle_id=1)
         for now, expected in ((NOW, ["reserved", "occupied", "unknown", "available"]),
                               (NOW + 4, ["available", "occupied", "unknown", "available"])):
             self.clock.return_value = now
@@ -426,7 +456,7 @@ class SensorDatabaseTests(unittest.TestCase):
 
     def test_snapshot_updates_only_sensors_and_invalidating_keeps_allocation(self):
         publish_readings(self.db, {"P1": False, "P2": True, "P3": None, "P4": False})
-        reservation = database.create_reservation(self.db, 1, 1, 1, 60)
+        reservation = database.reserve_for_account(self.db, 1, "P1", 60, vehicle_id=1)
         self.assertEqual([spot["status"] for spot in self.spots()], ["reserved", "occupied", "unknown", "available"])
         publish_readings(self.db, UNKNOWN_SPOTS)
         self.assertEqual([spot["status"] for spot in self.spots()], ["reserved", "unknown", "unknown", "unknown"])
@@ -443,11 +473,11 @@ class SensorDatabaseTests(unittest.TestCase):
         self.assertEqual([spot["status"] for spot in self.spots()[:2]], ["unknown", "unknown"])
         self.assertIsNone(parking_sessions.select_guest_spot(self.db))
         with self.assertRaisesRegex(database.ReservationConflict, "confirmed free"):
-            database.create_reservation(self.db, 1, 1, 1, 60)
+            database.reserve_for_account(self.db, 1, "P1", 60, vehicle_id=1)
 
     def test_stale_reserved_spot_withholds_entry_until_new_snapshot(self):
         publish_readings(self.db, {"P1": False})
-        reservation = database.create_reservation(self.db, 1, 1, 1, 60)
+        reservation = database.reserve_for_account(self.db, 1, "P1", 60, vehicle_id=1)
         self.clock.return_value = NOW + 8
         with self.assertRaisesRegex(parking_sessions.EntryConflict, "reserved spot"):
             parking_sessions.authorize_entry(self.db, "CJ12ABC")

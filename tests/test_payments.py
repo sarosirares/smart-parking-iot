@@ -156,7 +156,7 @@ class PaymentTests(unittest.TestCase):
 
     def test_my_parking_snapshot_shows_consumed_reservation_and_confirmed_session(self):
         vehicle_id = database.add_or_reactivate_vehicle(self.db, 1, "CJ34XYZ")
-        reservation_id = database.create_reservation(self.db, 1, vehicle_id, 3, 60)
+        reservation_id = database.reserve_for_account(self.db, 1, "P3", 60, vehicle_id=vehicle_id)
         hold = parking_sessions.authorize_entry(self.db, "CJ34XYZ")
         self.clock.return_value = NOW + 10
         session_id = parking_sessions.confirm_entry(self.db, hold["id"])

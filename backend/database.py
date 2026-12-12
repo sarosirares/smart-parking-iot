@@ -259,23 +259,6 @@ def _expire_reservations(connection, now):
     ).rowcount
 
 
-def expire_reservations(connection):
-    """Release expired claims and return the number of updated reservations."""
-    with write_transaction(connection):
-        return _expire_reservations(connection, int(time.time()))
-
-
-def create_reservation(connection, user_id, vehicle_id, spot_id, arrival_window_seconds):
-    """Reserve a confirmed free spot for the given account and vehicle."""
-    if type(arrival_window_seconds) is not int or arrival_window_seconds <= 0:
-        raise ValueError("Arrival window must be a positive number of seconds")
-
-    with write_transaction(connection):
-        now = int(time.time())
-        _expire_reservations(connection, now)
-        return _insert_reservation(connection, user_id, vehicle_id, spot_id, now, arrival_window_seconds)
-
-
 def reserve_for_account(connection, user_id, spot_number, arrival_window_seconds, *, vehicle_id=None, plate=None):
     """Resolve the vehicle and reserve a spot in a single write transaction."""
     normalized_plate = normalize_license_plate(plate) if plate is not None else None
@@ -362,13 +345,6 @@ def cancel_reservation(connection, user_id, reservation_id):
                 raise ReservationConflict("This reservation has a live entry authorization.")
             raise ReservationConflict("This reservation is no longer active.")
         return False
-
-
-def convert_reservation_to_session(connection, reservation_id, user_id, *, authorization_id=None):
-    """Confirm an owned reservation using the same authorization as guest entry."""
-    from .parking_sessions import confirm_reserved_entry
-
-    return confirm_reserved_entry(connection, reservation_id, user_id, authorization_id)
 
 
 if __name__ == "__main__":

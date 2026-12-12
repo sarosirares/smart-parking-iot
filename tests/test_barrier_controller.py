@@ -1,6 +1,7 @@
 import tempfile
 import time
 import unittest
+from collections import deque
 from pathlib import Path
 from queue import Queue, SimpleQueue
 from threading import Event
@@ -11,8 +12,22 @@ from backend import database, parking_sessions
 from camera.alpr_engine import ALPREngine
 from camera.recognition_worker import RecognitionAttempt, RecognitionWorker
 from hardware.arduino_bridge import SpotSerialMonitor
-from hardware.barrier_controller import BarrierBench, BarrierController, SimulatedSerial
+from hardware.barrier_controller import BarrierBench, BarrierController
 from hardware.sync_sensors import publish_readings
+
+
+class SimulatedSerial:
+    def __init__(self):
+        self.frames = deque()
+
+    def write(self, data):
+        command = data.decode("ascii").strip()
+        _, barrier_id, action = command.split()
+        self.frames.append(f"OK B {barrier_id} {90 if action == 'OPEN' else 0}\n".encode("ascii"))
+        return len(data)
+
+    def read_until(self, delimiter, size):
+        return self.frames.popleft() if self.frames else b""
 
 
 class BarrierTests(unittest.TestCase):
@@ -31,7 +46,8 @@ class BarrierTests(unittest.TestCase):
         self.addCleanup(clock.stop)
 
     def open_auto_attempt(self, lane):
-        bench = BarrierBench(self.db, Queue(), max_age=8, auto_confirm=True)
+        recognizer = SimpleNamespace(submit=lambda _: True, results=SimpleQueue())
+        bench = BarrierBench(self.db, Queue(), max_age=8, recognizer=recognizer)
         readings = {"entry": False, "exit": False}
         monitor = SimpleNamespace(
             stop=Event(), refresh_lanes=lambda: bench.on_snapshot(readings.copy()),
@@ -52,7 +68,8 @@ class BarrierTests(unittest.TestCase):
             )
         readings[lane] = True
         bench.on_lane(lane, True)
-        bench._operate(["plate", lane, plate])
+        recognizer.results.put((bench.recognition_attempt, plate))
+        bench.cycle()
         readings[lane] = False
         bench.on_lane(lane, False)
         return bench, monitor, readings
@@ -209,7 +226,8 @@ class BarrierTests(unittest.TestCase):
             self.assertEqual(self.controller.lanes["entry"].phase, "open")
 
     def test_bench_starts_disarmed_and_reconnect_requires_fresh_rearm(self):
-        bench = BarrierBench(self.db, Queue(), max_age=8)
+        recognizer = SimpleNamespace(submit=lambda _: True, results=SimpleQueue())
+        bench = BarrierBench(self.db, Queue(), max_age=8, recognizer=recognizer)
 
         class Monitor:
             stop = Event()
@@ -233,9 +251,13 @@ class BarrierTests(unittest.TestCase):
         bench._operate(["rearm"])
         monitor.readings = {"entry": True, "exit": False}
         monitor.on_lane("entry", True)
-        bench._operate(["plate", "entry", "CJ12ABC"])
+        with self.assertRaisesRegex(ValueError, "Commands:"):
+            bench._operate(["plate", "entry", "CJ12ABC"])
+        self.assertEqual(commands, [])
+        recognizer.results.put((bench.recognition_attempt, "CJ12ABC"))
+        bench.cycle()
         self.assertEqual(commands, [(0, "OPEN", 90)])
-        bench.commands.put("passed entry")
+        bench.commands.put("rearm")
         bench.attach(monitor)
         self.assertTrue(bench.commands.empty())
         monitor.refresh_lanes()
@@ -247,9 +269,13 @@ class BarrierTests(unittest.TestCase):
     def test_unknown_faults_one_lane_but_stale_snapshot_disarms_both(self):
         for unknown in (True, False):
             with self.subTest(unknown=unknown):
-                bench = BarrierBench(self.db, Queue(), max_age=8)
-                bench.on_snapshot({"entry": False, "exit": False})
-                bench.armed = True
+                bench = BarrierBench(self.db, Queue(), max_age=8, recognizer=SimpleNamespace(results=SimpleQueue()))
+                monitor = SimpleNamespace(
+                    stop=Event(), refresh_lanes=lambda: bench.on_snapshot({"entry": False, "exit": False}),
+                )
+                bench.attach(monitor)
+                monitor.refresh_lanes()
+                bench._operate(["rearm"])
                 if unknown:
                     bench.on_lane("exit", None)
                 else:
@@ -280,7 +306,10 @@ class BarrierTests(unittest.TestCase):
         readings["exit"] = None
         bench.on_lane("exit", None)
         with self.assertRaisesRegex(ValueError, "unknown"):
-            bench._operate(["passed", "exit"])
+            bench.controller.confirm_passage("exit")
+        with self.assertRaisesRegex(ValueError, "Commands:"):
+            bench._operate(["passed", "entry"])
+        self.assertIsNone(parking_sessions.find_unfinished_session(self.db, "CJ12ABC"))
         readings["exit"] = False
         bench.on_lane("exit", False)
         self.clock.return_value += 3

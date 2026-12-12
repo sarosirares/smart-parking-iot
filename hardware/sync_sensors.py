@@ -263,11 +263,12 @@ def main():
     supervised = os.environ.get("SMART_PARKING_SUPERVISED") == "1"
     if not args.port:
         parser.error("Set --port or SMART_PARKING_SERIAL_PORT")
-    if args.led_port:
-        try:
-            check_distinct_ports(args.port, args.led_port)
-        except (OSError, RuntimeError) as error:
-            parser.error(str(error))
+    if not args.led_port:
+        parser.error("Set --led-port or SMART_PARKING_LED_PORT")
+    try:
+        check_distinct_ports(args.port, args.led_port)
+    except (OSError, RuntimeError) as error:
+        parser.error(str(error))
     if args.baud <= 0 or args.read_timeout > args.reply_timeout or args.retry_interval > args.retry_max:
         parser.error("Require a positive baud rate, read timeout <= reply timeout, and retry interval <= retry max")
     if not args.database.is_file():
@@ -298,11 +299,10 @@ def main():
 
         def open_port():
             nonlocal mega_identity
-            if args.led_port:
-                try:
-                    mega_identity = serial_port_identity(args.port)
-                except RuntimeError as error:
-                    raise OSError(str(error)) from error
+            try:
+                mega_identity = serial_port_identity(args.port)
+            except RuntimeError as error:
+                raise OSError(str(error)) from error
             return serial.Serial(
                 args.port, args.baud, timeout=args.read_timeout, write_timeout=args.reply_timeout,
                 exclusive=True if os.name == "posix" else None,
@@ -333,7 +333,7 @@ def main():
             recognizer = RecognitionWorker()
             bench = BarrierBench(
                 connection, commands, max_age=args.lane_max_age, clear_delay=args.clear_delay,
-                recognizer=recognizer, auto_confirm=True,
+                recognizer=recognizer,
             )
             Thread(target=read_operator_commands, args=(commands, stop), daemon=True).start()
 
@@ -343,7 +343,7 @@ def main():
                 boot_delay=args.boot_delay, snapshot_interval=args.snapshot_interval, reply_timeout=args.reply_timeout,
                 retry_interval=args.retry_interval, retry_max=args.retry_max, bench=bench,
                 read_statuses=lambda: database.parking_spot_statuses(connection, int(time.time())),
-                open_led_port=open_led_port if args.led_port else None,
+                open_led_port=open_led_port,
             )
         except KeyboardInterrupt:
             pass

@@ -1,21 +1,13 @@
-"""Terminal-only barrier simulator. This module's CLI never opens a serial port."""
+"""Supervised barrier control for the serial worker."""
 
 import shlex
 import sqlite3
 import time
-from collections import deque
-from contextlib import closing
 from dataclasses import dataclass
-from pathlib import Path
 from queue import Empty
-from tempfile import TemporaryDirectory
-from threading import Event
 
-from backend import database, parking_sessions
+from backend import parking_sessions
 from camera.recognition_worker import RecognitionAttempt
-
-from .arduino_bridge import SpotSerialMonitor
-from .sync_sensors import publish_readings
 
 
 LANES = {
@@ -175,8 +167,7 @@ class BarrierController:
 class BarrierBench:
     """Run operator commands, serial I/O and database work on the worker thread."""
 
-    def __init__(self, connection, commands, *, max_age, clear_delay=3.0, detection_timeout=15.0,
-                 recognizer=None, auto_confirm=False):
+    def __init__(self, connection, commands, *, max_age, recognizer, clear_delay=3.0, detection_timeout=15.0):
         self.commands = commands
         self.max_age = max_age
         self.controller = BarrierController(
@@ -188,7 +179,6 @@ class BarrierBench:
         self.recognizer = recognizer
         self.recognition_attempt = None
         self.recognition_ambiguous = False
-        self.auto_confirm = auto_confirm
         self.notify = lambda *args: None
 
     def attach(self, monitor):
@@ -268,9 +258,7 @@ class BarrierBench:
         self.monitor.refresh_lanes()
         lane = "entry" if barrier_id == 0 else "exit"
         state = self.controller.lanes[lane]
-        allowed = state.detected is True if action == "OPEN" else self.controller._stably_clear(state)
-        if action == "OPEN" and self.recognizer is not None:
-            allowed = self._unambiguous(lane)
+        allowed = self._unambiguous(lane) if action == "OPEN" else self.controller._stably_clear(state)
         if not self.armed or not self._fresh() or self.monitor.stop.is_set():
             raise OSError("Serial interlock does not permit barrier commands")
         if (state.phase == "fault" or not allowed
@@ -292,12 +280,11 @@ class BarrierBench:
             self._operate(shlex.split(line))
             if self.armed:
                 self.controller.tick()
-            if self.armed and self.auto_confirm:
+            if self.armed:
                 self._confirm_clear_lanes()
             if self.armed:
                 self._recover_clear_lanes()
-            if self.recognizer is not None:
-                self._recognize()
+            self._recognize()
         except ValueError as error:
             print(error, flush=True)
 
@@ -350,7 +337,7 @@ class BarrierBench:
                 and self._unambiguous(lane))
 
     def _update_recognition(self, rising_lane):
-        if self.recognizer is None or not self.armed:
+        if not self.armed:
             return
         detections = tuple(state.detected for state in self.controller.lanes.values())
         if all(detected is True for detected in detections):
@@ -414,96 +401,4 @@ class BarrierBench:
             return
         if not self.armed:
             raise ValueError("Disarmed. Inspect both barriers before explicit re-arm.")
-        if self.recognizer is not None:
-            raise ValueError("Commands: status, rearm [LANE], quit")
-        if len(args) == 3 and args[0] == "plate" and args[1] in LANES:
-            print("Authorized:", self.controller.submit_plate(args[1], args[2]), flush=True)
-        elif len(args) == 2 and args[0] == "passed" and args[1] in LANES:
-            self.monitor.refresh_lanes()
-            print("Confirmed:", self.controller.confirm_passage(args[1]), flush=True)
-        else:
-            raise ValueError("Commands: status, rearm [LANE], plate LANE PLATE, passed LANE, quit")
-
-
-class SimulatedSerial:
-    """Fake Arduino transport used only by the terminal simulator."""
-
-    def __init__(self):
-        self.frames = deque()
-
-    def write(self, data):
-        command = data.decode("ascii").strip()
-        _, barrier_id, action = command.split()
-        print(f"Simulated Arduino: {command}")
-        self.frames.append(f"OK B {barrier_id} {90 if action == 'OPEN' else 0}\n".encode("ascii"))
-        return len(data)
-
-    def read_until(self, delimiter, size):
-        return self.frames.popleft() if self.frames else b""
-
-
-def main():
-    """Run against disposable fixtures with no hardware or public input."""
-    with TemporaryDirectory(prefix="smart-parking-barrier-") as directory:
-        path = Path(directory) / "simulation.sqlite3"
-        database.initialize_database(path)
-        with closing(database.connect(path)) as connection:
-            now = int(time.time())
-            publish_readings(connection, dict.fromkeys(("P1", "P2", "P3", "P4"), False))
-            session = connection.execute(
-                "INSERT INTO parking_sessions (license_plate, spot_id, entry_time, status) "
-                "VALUES ('B12ABC', 4, ?, 'paid')", (now - 60,),
-            ).lastrowid
-            connection.execute(
-                "INSERT INTO payments (session_id, amount, paid_at, valid_until) VALUES (?, 9, ?, ?)",
-                (session, now, now + 900),
-            )
-            _run_terminal(connection)
-
-
-def _run_terminal(connection):
-    port = SimulatedSerial()
-    monitor = SpotSerialMonitor(
-        port, lambda readings: publish_readings(connection, readings), Event(),
-        snapshot_interval=2, reply_timeout=1,
-    )
-    controller = BarrierController(connection, monitor.command_barrier)
-    monitor.on_lane = controller.on_lane
-    print("Simulation only. Paid exit fixture: B12ABC. Entry example: CJ12ABC.")
-    print("Commands: detect LANE, clear LANE, plate LANE PLATE, passed LANE, tick, status, reset, quit")
-    while True:
-        try:
-            command, *args = shlex.split(input("barriers> "))
-            if command == "quit":
-                return
-            if command == "status" and not args:
-                for lane in LANES:
-                    print(f"{lane}: {controller.describe(lane)}")
-            elif command == "reset" and not args:
-                port.frames.append(b"READY\n")
-                monitor.poll_once()
-            elif command == "tick" and not args:
-                controller.tick()
-            elif command in ("detect", "clear") and len(args) == 1 and args[0] in LANES:
-                frame = "BEAM" if args[0] == "entry" else "EXIT"
-                port.frames.append(f"EVT {frame} {int(command == 'detect')}\n".encode("ascii"))
-                monitor.poll_once()
-                if command == "clear":
-                    print(controller.describe(args[0]))
-            elif command == "plate" and len(args) == 2 and args[0] in LANES:
-                print("Authorization:", controller.submit_plate(*args))
-            elif command == "passed" and len(args) == 1 and args[0] in LANES:
-                print("Confirmed:", controller.confirm_passage(*args))
-            else:
-                print("Invalid command. Use entry or exit for LANE.")
-        except (EOFError, KeyboardInterrupt):
-            return
-        except OSError as error:
-            controller.link_lost(str(error))
-            print(f"{error}. Simulator latched in fault; restart to reconcile.")
-        except (ValueError, sqlite3.Error) as error:
-            print(error)
-
-
-if __name__ == "__main__":
-    main()
+        raise ValueError("Commands: status, rearm [LANE], quit")

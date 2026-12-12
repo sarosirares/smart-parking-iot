@@ -90,17 +90,6 @@ def find_unfinished_session(connection, raw_plate):
     ).fetchone()
 
 
-def list_account_sessions(connection, user_id):
-    return connection.execute(
-        """
-        SELECT s.id, s.license_plate, p.spot_number, s.reservation_id, s.status, s.entry_time, s.exit_time
-        FROM parking_sessions AS s JOIN parking_spots AS p ON p.id = s.spot_id
-        WHERE s.user_id = ? ORDER BY s.entry_time DESC, s.id DESC
-        """,
-        (user_id,),
-    ).fetchall()
-
-
 def _find_live_authorization(connection, plate, now):
     return connection.execute(
         """

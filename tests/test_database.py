@@ -8,7 +8,7 @@ from threading import Barrier
 from unittest.mock import patch
 
 from backend import database
-from backend.parking_sessions import authorize_entry
+from backend.parking_sessions import authorize_entry, confirm_reserved_entry
 
 
 NOW = 1_800_000_000
@@ -344,8 +344,8 @@ class DatabaseTests(unittest.TestCase):
         )
 
     def reserve(self, user_id=1, vehicle_id=1, spot="P1", window=60):
-        return database.create_reservation(
-            self.connection, user_id, vehicle_id, self.spots[spot], window
+        return database.reserve_for_account(
+            self.connection, user_id, spot, window, vehicle_id=vehicle_id
         )
 
     def insert_reservation(self, user_id, vehicle_id, spot, status="active"):
@@ -546,15 +546,17 @@ class DatabaseTests(unittest.TestCase):
         self.set_reading("P1", 0)
         first = self.reserve(window=10)
         self.clock.return_value = NOW + 9
-        self.assertEqual(database.expire_reservations(self.connection), 0)
+        with database.write_transaction(self.connection):
+            self.assertEqual(database._expire_reservations(self.connection, self.clock.return_value), 0)
         self.clock.return_value = NOW + 10
         with self.assertRaises(ValueError):
-            database.convert_reservation_to_session(self.connection, first, 1)
+            confirm_reserved_entry(self.connection, first, 1, None)
         second = self.reserve(user_id=2, vehicle_id=2)
         self.assertEqual(self.reservation_status(first), "expired")
         self.assertEqual(self.reservation_status(second), "active")
         self.clock.return_value = NOW + 70
-        self.assertEqual(database.expire_reservations(self.connection), 1)
+        with database.write_transaction(self.connection):
+            self.assertEqual(database._expire_reservations(self.connection, self.clock.return_value), 1)
         self.assertEqual(self.reservation_status(second), "expired")
 
     def test_conversion_keeps_account_plate_and_spot_and_cannot_repeat(self):
@@ -562,8 +564,8 @@ class DatabaseTests(unittest.TestCase):
         reservation = self.reserve()
         authorization = authorize_entry(self.connection, "CJ01ABC")
         with self.assertRaises(ValueError):
-            database.convert_reservation_to_session(self.connection, reservation, 2, authorization_id=authorization["id"])
-        session = database.convert_reservation_to_session(
+            confirm_reserved_entry(self.connection, reservation, 2, authorization_id=authorization["id"])
+        session = confirm_reserved_entry(
             self.connection, reservation, 1, authorization_id=authorization["id"]
         )
         self.assertEqual(self.reservation_status(reservation), "used")
@@ -573,7 +575,7 @@ class DatabaseTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(tuple(row), (1, 1, self.spots["P1"], reservation, NOW, "active"))
         with self.assertRaises(ValueError):
-            database.convert_reservation_to_session(self.connection, reservation, 1)
+            confirm_reserved_entry(self.connection, reservation, 1, None)
         with self.assertRaises(sqlite3.IntegrityError):
             self.insert_session(1, 1, "P1", "completed", reservation)
         with self.assertRaises(sqlite3.IntegrityError):
@@ -610,7 +612,7 @@ class DatabaseTests(unittest.TestCase):
             """
         )
         with self.assertRaisesRegex(sqlite3.IntegrityError, "Test insertion failure"):
-            database.convert_reservation_to_session(
+            confirm_reserved_entry(
                 self.connection, reservation, 1, authorization_id=authorization["id"]
             )
         self.assertEqual(self.reservation_status(reservation), "active")
@@ -654,7 +656,8 @@ class DatabaseTests(unittest.TestCase):
         self.clock.return_value = NOW + 10
         self.assertTrue(database.archive_vehicle(self.connection, 1, 1))
         self.assertEqual(self.reservation_status(reservation), "active")
-        self.assertEqual(database.expire_reservations(self.connection), 1)
+        with database.write_transaction(self.connection):
+            self.assertEqual(database._expire_reservations(self.connection, self.clock.return_value), 1)
         self.assertEqual(self.reservation_status(reservation), "expired")
         with self.assertRaisesRegex(ValueError, "active vehicle"):
             self.reserve()
@@ -712,7 +715,7 @@ class DatabaseTests(unittest.TestCase):
                         start.wait()
                         if allocation == "reservation":
                             try:
-                                database.create_reservation(connection, 1, 1, self.spots["P1"], 60)
+                                database.reserve_for_account(connection, 1, "P1", 60, vehicle_id=1)
                             except ValueError as error:
                                 self.assertIn("active vehicle", str(error))
                                 return False
@@ -749,7 +752,7 @@ class DatabaseTests(unittest.TestCase):
             with closing(database.connect(self.path)) as connection:
                 start.wait()
                 try:
-                    database.create_reservation(connection, user_id, vehicle_id, self.spots[spot], 60)
+                    database.reserve_for_account(connection, user_id, spot, 60, vehicle_id=vehicle_id)
                 except sqlite3.IntegrityError:
                     return "conflict"
                 return "reserved"

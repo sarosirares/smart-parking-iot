@@ -10,20 +10,6 @@ const int BARRIER_CLOSED[2] = {0, 0};    // Adjust after calibration
 const int BARRIER_OPEN[2]   = {90, 90};  // Adjust after calibration
 Servo barriers[2];
 
-// --- Parking Spot LED Configuration ---
-struct SpotPins {
-  uint8_t red;
-  uint8_t green;
-  uint8_t blue;
-};
-
-const SpotPins SPOTS[4] = {
-  {22, 23, 24},  // Spot 0
-  {25, 26, 27},  // Spot 1
-  {28, 29, 30},  // Spot 2
-  {31, 32, 33}   // Spot 3
-};
-
 // --- 16x2 Parallel LCD (RS, E, D4, D5, D6, D7) ---
 LiquidCrystal lcd(44, 45, 46, 47, 48, 49);
 
@@ -198,29 +184,6 @@ void checkUltrasonics() {
   idx = (idx + 1) % SENSOR_COUNT;
 }
 
-// --- Spot LED Control ---
-bool setSpotState(int spotId, const char* state) {
-  if (spotId < 0 || spotId >= 4) return false;
-
-  uint8_t r = LOW, g = LOW, b = LOW;
-  if (strcmp(state, "TAKEN") == 0) {
-    r = HIGH;
-  } else if (strcmp(state, "FREE") == 0) {
-    g = HIGH;
-  } else if (strcmp(state, "ASSIGNED") == 0) {
-    b = HIGH;
-  } else if (strcmp(state, "OFF") == 0) {
-    // All LOW
-  } else {
-    return false;
-  }
-
-  digitalWrite(SPOTS[spotId].red, r);
-  digitalWrite(SPOTS[spotId].green, g);
-  digitalWrite(SPOTS[spotId].blue, b);
-  return true;
-}
-
 // --- Serial Command Parser ---
 void handleCommand(char* line) {
   // Handle LCD first so spaces inside the text aren't split by strtok
@@ -313,45 +276,6 @@ void handleCommand(char* line) {
     return;
   }
 
-  if (strcmp(cmd, "SPOT") == 0) {
-    char* idStr = strtok(nullptr, " \t");
-    char* stateStr = strtok(nullptr, " \t");
-    if (!idStr || !stateStr) {
-      Serial.println("ERR SPOT_ARGS");
-      return;
-    }
-
-    int id = atoi(idStr);
-    if (!setSpotState(id, stateStr)) {
-      Serial.println("ERR SPOT_VAL");
-      return;
-    }
-
-    Serial.print("OK SPOT ");
-    Serial.print(id);
-    Serial.print(" ");
-    Serial.println(stateStr);
-    return;
-  }
-
-  if (strcmp(cmd, "ALL") == 0) {
-    char* stateStr = strtok(nullptr, " \t");
-    if (!stateStr) {
-      Serial.println("ERR ALL_ARGS");
-      return;
-    }
-
-    for (int i = 0; i < 4; i++) {
-      if (!setSpotState(i, stateStr)) {
-        Serial.println("ERR ALL_VAL");
-        return;
-      }
-    }
-    Serial.print("OK ALL ");
-    Serial.println(stateStr);
-    return;
-  }
-
   Serial.println("ERR UNKNOWN_CMD");
 }
 
@@ -361,13 +285,6 @@ void setup() {
   for (int i = 0; i < 2; i++) {
     barriers[i].attach(SERVO_PINS[i]);
     barriers[i].write(BARRIER_CLOSED[i]);
-  }
-
-  for (int i = 0; i < 4; i++) {
-    pinMode(SPOTS[i].red, OUTPUT);
-    pinMode(SPOTS[i].green, OUTPUT);
-    pinMode(SPOTS[i].blue, OUTPUT);
-    setSpotState(i, "OFF");
   }
 
   for (uint8_t i = 0; i < SENSOR_COUNT; i++) {
