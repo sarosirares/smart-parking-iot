@@ -294,7 +294,7 @@ class BarrierTests(unittest.TestCase):
         self.assertEqual(bench.controller.lanes["exit"].phase, "fault")
         self.assertEqual(self.commands, [(0, "OPEN", 90), (0, "CLOSE", 0)])
 
-    def test_alpr_result_requires_current_detection_after_clear_timeout_and_reconnect(self):
+    def recognition_bench(self):
         requests, commands = [], []
         recognizer = SimpleNamespace(
             results=SimpleQueue(), submit=lambda attempt: requests.append(attempt) or True,
@@ -315,9 +315,10 @@ class BarrierTests(unittest.TestCase):
         bench.attach(monitor)
         monitor.refresh_lanes()
         bench._operate(["rearm"])
-        bench.on_lane("exit", True)
-        bench.cycle()
-        self.assertEqual(requests, [])
+        return bench, monitor, recognizer, requests, commands
+
+    def test_alpr_result_requires_current_detection_after_clear_timeout_and_reconnect(self):
+        bench, monitor, recognizer, requests, commands = self.recognition_bench()
         bench.on_lane("entry", True)
         bench.cycle()
         self.assertEqual(requests[-1].lane, "entry")
@@ -346,6 +347,46 @@ class BarrierTests(unittest.TestCase):
         bench.cycle()
         self.assertEqual(commands, [(0, "OPEN", 90)])
         self.assertIsNone(parking_sessions.find_unfinished_session(self.db, "CJ12ABC"))
+
+    def test_simultaneous_detection_requires_both_clear_and_fresh_exit_detection(self):
+        bench, monitor, recognizer, requests, commands = self.recognition_bench()
+        bench.on_lane("entry", True)
+        first = requests[-1]
+        bench.on_lane("exit", True)
+        self.assertTrue(first.cancelled.is_set())
+        bench.on_lane("entry", False)
+        recognizer.results.put((first, "CJ12ABC"))
+        bench.cycle()
+        self.assertEqual(requests, [first])
+        self.assertEqual(commands, [])
+
+        bench.on_lane("exit", False)
+        session_id = self.db.execute(
+            "INSERT INTO parking_sessions (license_plate, spot_id, entry_time, status) "
+            "VALUES ('B12ABC', 1, unixepoch() - 60, 'paid')"
+        ).lastrowid
+        self.db.execute(
+            "INSERT INTO payments (session_id, amount, paid_at, valid_until) "
+            "VALUES (?, 9, unixepoch(), unixepoch() + 60)", (session_id,),
+        )
+        monitor.readings = {"entry": False, "exit": True}
+        bench.on_lane("exit", True)
+        self.assertEqual(requests[-1].lane, "exit")
+        recognizer.results.put((requests[-1], "B12ABC"))
+        bench.cycle()
+        self.assertEqual(commands, [(1, "OPEN", 90)])
+        self.assertEqual(parking_sessions.find_unfinished_session(self.db, "B12ABC")["id"], session_id)
+
+    def test_alpr_fresh_snapshot_rejects_late_peer_detection(self):
+        bench, monitor, recognizer, requests, commands = self.recognition_bench()
+        bench.on_lane("entry", True)
+        # The second lane became occupied before its event was read.
+        monitor.readings = {"entry": True, "exit": True}
+        recognizer.results.put((requests[-1], "CJ12ABC"))
+        bench.cycle()
+        self.assertTrue(requests[-1].cancelled.is_set())
+        self.assertEqual(commands, [])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM entry_authorizations").fetchone()[0], 0)
 
 
 class BarrierRoutingTests(unittest.TestCase):

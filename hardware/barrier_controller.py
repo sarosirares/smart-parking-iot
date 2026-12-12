@@ -176,7 +176,7 @@ class BarrierBench:
     """Run operator commands, serial I/O and database work on the worker thread."""
 
     def __init__(self, connection, commands, *, max_age, clear_delay=3.0, detection_timeout=15.0,
-                 recognizer=None, recognition_lane="entry", auto_confirm=False):
+                 recognizer=None, auto_confirm=False):
         self.commands = commands
         self.max_age = max_age
         self.controller = BarrierController(
@@ -186,8 +186,8 @@ class BarrierBench:
         self.snapshot_at = None
         self.monitor = None
         self.recognizer = recognizer
-        self.recognition_lane = recognition_lane
         self.recognition_attempt = None
+        self.recognition_ambiguous = False
         self.auto_confirm = auto_confirm
 
     def attach(self, monitor):
@@ -199,6 +199,7 @@ class BarrierBench:
 
     def link_lost(self, reason):
         self._cancel_recognition()
+        self.recognition_ambiguous = False
         self.armed = False
         self.snapshot_at = None
         self.controller.link_lost(reason)
@@ -209,8 +210,11 @@ class BarrierBench:
                 break
 
     def on_lane(self, lane, detected):
-        if lane == self.recognition_lane and detected is not True:
-            self._cancel_recognition()
+        previous = self.controller.lanes[lane].detected
+        self._apply_lane(lane, detected)
+        self._update_recognition(lane if previous is False and detected is True else None)
+
+    def _apply_lane(self, lane, detected):
         if detected is None and self.armed:
             state = self.controller.lanes[lane]
             if state.phase != "fault":
@@ -220,9 +224,14 @@ class BarrierBench:
         self.controller.on_lane(lane, detected)
 
     def on_snapshot(self, readings):
+        rising = [
+            lane for lane, detected in readings.items()
+            if self.controller.lanes[lane].detected is False and detected is True
+        ]
         for lane, detected in readings.items():
-            self.on_lane(lane, detected)
+            self._apply_lane(lane, detected)
         self.snapshot_at = time.monotonic()
+        self._update_recognition(rising[0] if len(rising) == 1 else None)
 
     def _fresh(self):
         return self.snapshot_at is not None and time.monotonic() - self.snapshot_at < self.max_age
@@ -253,6 +262,8 @@ class BarrierBench:
         lane = "entry" if barrier_id == 0 else "exit"
         state = self.controller.lanes[lane]
         allowed = state.detected is True if action == "OPEN" else self.controller._stably_clear(state)
+        if action == "OPEN" and self.recognizer is not None:
+            allowed = self._unambiguous(lane)
         if not self.armed or not self._fresh() or self.monitor.stop.is_set():
             raise OSError("Serial interlock does not permit barrier commands")
         if (state.phase == "fault" or not allowed
@@ -300,26 +311,50 @@ class BarrierBench:
             self.recognition_attempt.cancelled.set()
             self.recognition_attempt = None
 
+    def _unambiguous(self, lane):
+        other = "exit" if lane == "entry" else "entry"
+        return (not self.recognition_ambiguous and self.controller.lanes[lane].detected is True
+                and self.controller.lanes[other].detected is False)
+
+    def _waiting_for_recognition(self, lane):
+        return (self.armed and self._fresh() and self.controller.lanes[lane].phase == "waiting"
+                and self._unambiguous(lane))
+
+    def _update_recognition(self, rising_lane):
+        if self.recognizer is None or not self.armed:
+            return
+        detections = tuple(state.detected for state in self.controller.lanes.values())
+        if all(detected is True for detected in detections):
+            if not self.recognition_ambiguous:
+                print("Both lanes detected. Clear both lanes before another recognition attempt.", flush=True)
+            self.recognition_ambiguous = True
+        elif all(detected is False for detected in detections):
+            self.recognition_ambiguous = False
+        attempt = self.recognition_attempt
+        if attempt is not None and not self._waiting_for_recognition(attempt.lane):
+            self._cancel_recognition()
+        if rising_lane is not None and self.recognition_attempt is None and self._waiting_for_recognition(rising_lane):
+            state = self.controller.lanes[rising_lane]
+            attempt = RecognitionAttempt(rising_lane, state.detected_at + self.controller.detection_timeout)
+            if self.recognizer.submit(attempt):
+                self.recognition_attempt = attempt
+
     def _recognize(self):
-        lane = self.recognition_lane
-        state = self.controller.lanes[lane]
-        waiting = self.armed and self._fresh() and state.phase == "waiting" and state.detected is True
-        if not waiting:
+        attempt = self.recognition_attempt
+        if attempt is not None and (not attempt.is_current() or not self._waiting_for_recognition(attempt.lane)):
             self._cancel_recognition()
         try:
             attempt, plate = self.recognizer.results.get_nowait()
         except Empty:
-            pass
-        else:
-            if waiting and attempt is self.recognition_attempt and attempt.is_current():
-                # Only this thread can authorize or access serial and SQLite.
-                self._cancel_recognition()
-                print("ALPR authorization:", self.controller.submit_plate(lane, plate), flush=True)
-                return
-        if waiting and self.recognition_attempt is None:
-            attempt = RecognitionAttempt(lane, state.detected_at + self.controller.detection_timeout)
-            if attempt.is_current() and self.recognizer.submit(attempt):
-                self.recognition_attempt = attempt
+            return
+        if attempt is not self.recognition_attempt:
+            return
+        self.monitor.refresh_lanes()
+        if (attempt is self.recognition_attempt and attempt.is_current()
+                and not self.monitor.stop.is_set() and self._waiting_for_recognition(attempt.lane)):
+            # Only this thread can authorize or access serial and SQLite.
+            self._cancel_recognition()
+            print("ALPR authorization:", self.controller.submit_plate(attempt.lane, plate), flush=True)
 
     def _operate(self, args):
         if not args:
@@ -334,6 +369,8 @@ class BarrierBench:
             return
         if not self.armed:
             raise ValueError("Disarmed. Inspect both barriers before explicit re-arm.")
+        if self.recognizer is not None:
+            raise ValueError("Commands: status, rearm [LANE], quit")
         if len(args) == 3 and args[0] == "plate" and args[1] in LANES:
             print("Authorized:", self.controller.submit_plate(args[1], args[2]), flush=True)
         elif len(args) == 2 and args[0] == "passed" and args[1] in LANES:

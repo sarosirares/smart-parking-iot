@@ -122,11 +122,11 @@ def positive_seconds(raw):
     return value
 
 
-def read_bench_commands(commands, stop):
+def read_operator_commands(commands, stop):
     """Keep terminal reads off the serial and SQLite worker thread."""
     while not stop.is_set():
         try:
-            line = input("bench> ").strip()
+            line = input("parking> ").strip()
         except EOFError:
             stop.set()
             return
@@ -136,14 +136,15 @@ def read_bench_commands(commands, stop):
         try:
             commands.put_nowait(line)
         except Full:
-            print("Bench command queue is full. Try again after the worker responds.", flush=True)
+            print("Operator command queue is full. Try again after the worker responds.", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog="Set SMART_PARKING_SENSOR_MAX_AGE_SECONDS in both the worker and Flask environments "
-               "to enable crash-safe freshness checks. Start with 8 seconds for the default timings.",
+               "(8 seconds with the default timings). Set SMART_PARKING_SUPERVISED=1 only for supervised "
+               "ALPR and automatic confirmation with both barrier arms disconnected.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--port", default=os.environ.get("SMART_PARKING_SERIAL_PORT"), help="Arduino serial device")
@@ -156,21 +157,12 @@ def main():
                         help="Seconds between heartbeat and snapshot cycles")
     parser.add_argument("--retry-interval", type=positive_seconds, default=1.0, help="Initial reconnect delay in seconds")
     parser.add_argument("--retry-max", type=positive_seconds, default=5.0, help="Maximum reconnect delay in seconds")
-    parser.add_argument("--barrier-bench", action="store_true",
-                        help="Enable terminal barrier tests with BOTH barrier arms disconnected")
-    parser.add_argument("--auto-confirm", action="store_true",
-                        help="Assume prototype passage after the clear delay in barrier bench mode")
-    parser.add_argument("--alpr-lane", choices=("entry", "exit"), nargs="?", const="entry",
-                        help="Enable camera recognition for one verified lane (entry when omitted)")
     parser.add_argument("--lane-max-age", type=positive_seconds, default=8.0,
-                        help="Barrier bench lane snapshot freshness limit in seconds")
+                        help="Lane snapshot freshness limit in seconds")
     parser.add_argument("--clear-delay", type=positive_seconds, default=3.0,
                         help="Continuously clear delay before passage confirmation and closing")
     args = parser.parse_args()
-    if args.alpr_lane and not args.barrier_bench:
-        parser.error("--alpr-lane requires --barrier-bench")
-    if args.auto_confirm and not args.barrier_bench:
-        parser.error("--auto-confirm requires --barrier-bench")
+    supervised = os.environ.get("SMART_PARKING_SUPERVISED") == "1"
     if not args.port:
         parser.error("Set --port or SMART_PARKING_SERIAL_PORT")
     if args.baud <= 0 or args.read_timeout > args.reply_timeout or args.retry_interval > args.retry_max:
@@ -181,10 +173,10 @@ def main():
         cutoff = database.sensor_cutoff(0)
     except ValueError as error:
         parser.error(str(error))
-    cycle_bound = args.snapshot_interval + (3 if args.barrier_bench else 2) * args.reply_timeout
+    cycle_bound = args.snapshot_interval + (3 if supervised else 2) * args.reply_timeout
     if cutoff is None or -cutoff <= cycle_bound:
         parser.error("Set SMART_PARKING_SENSOR_MAX_AGE_SECONDS above the heartbeat and snapshot cycle bound")
-    if args.barrier_bench and args.lane_max_age <= cycle_bound:
+    if supervised and args.lane_max_age <= cycle_bound:
         parser.error("Set --lane-max-age above the heartbeat and snapshot cycle bound")
     try:
         import serial
@@ -206,21 +198,20 @@ def main():
             )
 
         bench = recognizer = None
-        if args.barrier_bench:
+        if supervised:
+            from camera.recognition_worker import RecognitionWorker
+
             from .barrier_controller import BarrierBench
 
-            print("BARRIER BENCH: disconnect both barrier arms before operating. "
-                  "Commands: status, rearm, plate LANE PLATE, passed LANE, quit", flush=True)
+            print("SUPERVISED PROTOTYPE: keep both barrier arms disconnected. "
+                  "Commands: status, rearm [entry|exit], quit", flush=True)
             commands = Queue(maxsize=16)
-            if args.alpr_lane:
-                from camera.recognition_worker import RecognitionWorker
-
-                recognizer = RecognitionWorker()
+            recognizer = RecognitionWorker()
             bench = BarrierBench(
                 connection, commands, max_age=args.lane_max_age, clear_delay=args.clear_delay,
-                recognizer=recognizer, recognition_lane=args.alpr_lane or "entry", auto_confirm=args.auto_confirm,
+                recognizer=recognizer, auto_confirm=True,
             )
-            Thread(target=read_bench_commands, args=(commands, stop), daemon=True).start()
+            Thread(target=read_operator_commands, args=(commands, stop), daemon=True).start()
 
         try:
             run_worker(
