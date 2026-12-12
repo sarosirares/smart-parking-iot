@@ -30,6 +30,90 @@ class BarrierTests(unittest.TestCase):
         self.clock = clock.start()
         self.addCleanup(clock.stop)
 
+    def open_auto_attempt(self, lane):
+        bench = BarrierBench(self.db, Queue(), max_age=8, auto_confirm=True)
+        readings = {"entry": False, "exit": False}
+        monitor = SimpleNamespace(
+            stop=Event(), refresh_lanes=lambda: bench.on_snapshot(readings.copy()),
+            command_barrier=lambda *command: self.commands.append(command),
+        )
+        bench.attach(monitor)
+        monitor.refresh_lanes()
+        bench._operate(["rearm"])
+        plate = "CJ12ABC"
+        if lane == "exit":
+            session = self.db.execute(
+                "INSERT INTO parking_sessions (license_plate, spot_id, entry_time, status) "
+                "VALUES (?, 1, unixepoch() - 60, 'paid')", (plate,),
+            ).lastrowid
+            self.db.execute(
+                "INSERT INTO payments (session_id, amount, paid_at, valid_until) "
+                "VALUES (?, 9, unixepoch(), unixepoch() + 60)", (session,),
+            )
+        readings[lane] = True
+        bench.on_lane(lane, True)
+        bench._operate(["plate", lane, plate])
+        readings[lane] = False
+        bench.on_lane(lane, False)
+        return bench, monitor, readings
+
+    def test_auto_entry_confirms_at_three_seconds_and_only_once(self):
+        bench, _, _ = self.open_auto_attempt("entry")
+        self.clock.return_value += 2.9
+        bench.cycle()
+        self.assertIsNone(parking_sessions.find_unfinished_session(self.db, "CJ12ABC"))
+        self.clock.return_value = 103
+        bench.cycle()
+        self.assertEqual(bench.controller.lanes["entry"].phase, "confirmed")
+        bench.cycle()
+        bench.cycle()
+        self.assertEqual(self.commands, [(0, "OPEN", 90), (0, "CLOSE", 0)])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM parking_sessions").fetchone()[0], 1)
+
+    def test_auto_exit_rechecks_clearance_and_restarts_delay_on_detection(self):
+        bench, _, readings = self.open_auto_attempt("exit")
+        self.clock.return_value = 103
+        readings["exit"] = True  # Fresh snapshot catches a pending detection.
+        bench.cycle()
+        self.assertEqual(parking_sessions.find_unfinished_session(self.db, "CJ12ABC")["status"], "paid")
+        readings["exit"] = False
+        bench.on_lane("exit", False)
+        self.clock.return_value = 106
+        bench.cycle()
+        self.assertIsNone(parking_sessions.find_unfinished_session(self.db, "CJ12ABC"))
+        bench.cycle()
+        self.assertEqual(self.commands, [(1, "OPEN", 90), (1, "CLOSE", 0)])
+
+    def test_auto_confirmation_denies_unknown_or_reconnected_lane(self):
+        for fault in ("unknown", "reconnect"):
+            with self.subTest(fault=fault):
+                bench, monitor, readings = self.open_auto_attempt("entry")
+                self.clock.return_value += 3
+                if fault == "unknown":
+                    readings["entry"] = None
+                else:
+                    bench.attach(monitor)
+                    monitor.refresh_lanes()
+                bench.cycle()
+                self.assertFalse(bench.armed)
+                self.assertIsNone(parking_sessions.find_unfinished_session(self.db, "CJ12ABC"))
+        self.assertEqual(self.commands, [(0, "OPEN", 90)] * 2)
+
+    def test_auto_confirmation_denies_exact_deadline_even_during_refresh(self):
+        bench, monitor, readings = self.open_auto_attempt("entry")
+        self.clock.return_value += 3
+        deadline = bench.controller.lanes["entry"].permit["expires_at"]
+        with patch("hardware.barrier_controller.time.time", return_value=deadline - 1) as wall_clock:
+            def refresh():
+                bench.on_snapshot(readings.copy())
+                wall_clock.return_value = deadline
+
+            monitor.refresh_lanes = refresh
+            bench.cycle()
+        self.assertFalse(bench.armed)
+        self.assertIsNone(parking_sessions.find_unfinished_session(self.db, "CJ12ABC"))
+        self.assertEqual(self.commands, [(0, "OPEN", 90)])
+
     def test_denied_exit_and_duplicate_detection_do_not_send_commands(self):
         self.controller.on_lane("exit", True)
         with self.assertRaises(parking_sessions.ExitConflict):

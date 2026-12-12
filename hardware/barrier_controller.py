@@ -164,7 +164,7 @@ class BarrierBench:
     """Run operator commands, serial I/O and database work on the worker thread."""
 
     def __init__(self, connection, commands, *, max_age, clear_delay=3.0, detection_timeout=15.0,
-                 recognizer=None, recognition_lane="entry"):
+                 recognizer=None, recognition_lane="entry", auto_confirm=False):
         self.commands = commands
         self.max_age = max_age
         self.controller = BarrierController(
@@ -176,6 +176,7 @@ class BarrierBench:
         self.recognizer = recognizer
         self.recognition_lane = recognition_lane
         self.recognition_attempt = None
+        self.auto_confirm = auto_confirm
 
     def attach(self, monitor):
         self.link_lost("Awaiting lane snapshot and explicit operator re-arm")
@@ -246,6 +247,8 @@ class BarrierBench:
             self._operate(shlex.split(line))
             if self.armed:
                 self.controller.tick()
+            if self.armed and self.auto_confirm:
+                self._confirm_clear_lanes()
             if self.recognizer is not None:
                 self._recognize()
         except ValueError as error:
@@ -257,6 +260,18 @@ class BarrierBench:
                 if fault:
                     self.link_lost(fault)
                     print(f"Disarmed: {fault}", flush=True)
+
+    def _confirm_clear_lanes(self):
+        for lane, state in self.controller.lanes.items():
+            if not self.armed or self.monitor.stop.is_set():
+                return
+            if state.phase != "open" or not self.controller._stably_clear(state):
+                continue
+            self.monitor.refresh_lanes()
+            if self.armed and self._fresh() and not self.monitor.stop.is_set() and self.controller._stably_clear(state):
+                # This is inferred passage for the supervised prototype.
+                result = self.controller.confirm_passage(lane)
+                print(f"{lane}: prototype passage assumed from sustained clearance: {result}", flush=True)
 
     def _cancel_recognition(self):
         if self.recognition_attempt is not None:

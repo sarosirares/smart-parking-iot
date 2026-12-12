@@ -158,6 +158,8 @@ def main():
     parser.add_argument("--retry-max", type=positive_seconds, default=5.0, help="Maximum reconnect delay in seconds")
     parser.add_argument("--barrier-bench", action="store_true",
                         help="Enable terminal barrier tests with BOTH barrier arms disconnected")
+    parser.add_argument("--auto-confirm", action="store_true",
+                        help="Assume prototype passage after the clear delay in barrier bench mode")
     parser.add_argument("--alpr-lane", choices=("entry", "exit"), nargs="?", const="entry",
                         help="Enable camera recognition for one verified lane (entry when omitted)")
     parser.add_argument("--lane-max-age", type=positive_seconds, default=8.0,
@@ -167,6 +169,8 @@ def main():
     args = parser.parse_args()
     if args.alpr_lane and not args.barrier_bench:
         parser.error("--alpr-lane requires --barrier-bench")
+    if args.auto_confirm and not args.barrier_bench:
+        parser.error("--auto-confirm requires --barrier-bench")
     if not args.port:
         parser.error("Set --port or SMART_PARKING_SERIAL_PORT")
     if args.baud <= 0 or args.read_timeout > args.reply_timeout or args.retry_interval > args.retry_max:
@@ -214,7 +218,7 @@ def main():
                 recognizer = RecognitionWorker()
             bench = BarrierBench(
                 connection, commands, max_age=args.lane_max_age, clear_delay=args.clear_delay,
-                recognizer=recognizer, recognition_lane=args.alpr_lane or "entry",
+                recognizer=recognizer, recognition_lane=args.alpr_lane or "entry", auto_confirm=args.auto_confirm,
             )
             Thread(target=read_bench_commands, args=(commands, stop), daemon=True).start()
 

@@ -5,7 +5,7 @@
 #include <ctype.h>
 
 // --- Barrier Configuration ---
-const uint8_t SERVO_PINS[2] = {52, 53};
+const uint8_t SERVO_PINS[2] = {53, 52};
 const int BARRIER_CLOSED[2] = {0, 0};    // Adjust after calibration
 const int BARRIER_OPEN[2]   = {90, 90};  // Adjust after calibration
 Servo barriers[2];
@@ -34,7 +34,7 @@ const int SPOT_THRESHOLD_CM = 10;   // Car parked if closer than 10 cm
 const int HYSTERESIS_CM     = 3;    // Must clear beyond threshold + 3 cm to reset
 const uint8_t CONFIRM_READS = 2;    // Consecutive reads needed to flip state
 const unsigned long ULTRASONIC_POLL_MS = 50;  // One sensor per interval
-const unsigned long ECHO_TIMEOUT_US = 6000;
+const unsigned long ECHO_TIMEOUT_US = 12000;
 const int NO_ECHO_CM = 999;  // Keep the existing DIST diagnostic sentinel
 
 struct UltrasonicSensor {
