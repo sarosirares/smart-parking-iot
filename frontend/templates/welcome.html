@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Smart Parking</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='parking-map.css') }}">
+</head>
+<body class="entry-page">
+    <main class="surface entry-card">
+        <h1>Smart Parking</h1>
+        {% if auth_enabled %}
+        <a class="button primary" href="{{ url_for('auth.login') }}">Log in</a>
+        <a class="button" href="{{ url_for('auth.register') }}">Create an account</a>
+        {% endif %}
+        <a class="button quiet" href="{{ url_for('parking') }}">Continue as guest</a>
+    </main>
+</body>
+</html>

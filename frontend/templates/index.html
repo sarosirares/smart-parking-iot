@@ -6,37 +6,42 @@
     <title>Smart Parking</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='parking-map.css') }}">
     <script defer src="{{ url_for('static', filename='parking-map.js') }}"></script>
+    {% if auth_enabled %}<script defer src="{{ url_for('static', filename='find-pay.js') }}"></script>{% endif %}
 </head>
 <body>
+    {% macro dialog_header(title, id) %}
+    <header class="dialog-header">
+        <h2 id="{{ id }}">{{ title }}</h2>
+        <form method="dialog"><button type="submit" class="quiet" aria-label="Close {{ title }}">Close</button></form>
+    </header>
+    {% endmacro %}
     <main>
         <header class="page-header">
-            <div>
-                <h1>Smart Parking</h1>
-                <p class="availability" id="availability" role="status">— / 4 available</p>
-            </div>
-            {% if auth_enabled %}
-            <a href="{{ url_for('payments.index') }}">Find &amp; Pay</a>
-            {% endif %}
-            {% if user %}
-            <nav class="account" aria-label="Account">
-                <span>Signed in as {{ user.username }}</span>
-                {% if user.role == 'admin' %}
-                <a href="{{ url_for('admin.dashboard') }}">Admin</a>
+            <h1>Smart Parking</h1>
+            <nav class="account" aria-label="Parking">
+                {% if user %}
+                <button type="button" data-dialog="reservations-dialog">My Reservations</button>
+                <button type="button" data-dialog="vehicles-dialog">My Vehicles</button>
+                <button type="button" data-dialog="parking-dialog">My Parking</button>
+                {% if user.role == 'admin' %}<a href="{{ url_for('admin.dashboard') }}">Admin</a>{% endif %}
                 {% endif %}
-                <a href="{{ url_for('vehicles.index') }}">My vehicles</a>
+                {% if auth_enabled %}
+                <button type="button" data-dialog="find-pay-dialog">Find &amp; Pay</button>
+                {% endif %}
+                {% if user %}
                 <form method="post" action="{{ url_for('auth.logout') }}">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    <button type="submit">Log out</button>
+                    <button type="submit" class="quiet">Log out</button>
                 </form>
-            </nav>
-            {% elif auth_enabled %}
-            <nav class="account" aria-label="Account">
-                <a href="{{ url_for('auth.register') }}">Register</a>
+                {% elif auth_enabled %}
                 <a href="{{ url_for('auth.login') }}">Log in</a>
+                {% endif %}
             </nav>
-            {% endif %}
         </header>
-
+        <div class="map-toolbar">
+            <p class="availability" id="availability" role="status">— / 4 available</p>
+            <p id="map-message" class="map-message" role="status">Connecting</p>
+        </div>
         <div class="map-card">
             <svg class="parking-map" viewBox="0 0 840 620" role="group"
                  aria-label="Parking layout" data-spots-url="{{ url_for('parking_spots') }}">
@@ -55,8 +60,8 @@
 
                 {% for spot, x in [('P1', 32), ('P2', 136), ('P3', 240), ('P4', 344)] %}
                 <g class="spot" data-spot="{{ spot }}" data-status="unknown"
-                   transform="translate({{ x }} 29)" role="button" tabindex="-1"
-                   aria-label="{{ spot }}, unknown" aria-disabled="true" aria-pressed="false">
+                   transform="translate({{ x }} 29)" role="button" tabindex="0"
+                   aria-label="{{ spot }}, unknown" aria-haspopup="dialog">
                     <rect class="bay" width="96" height="205" rx="12"/>
                     <text class="spot-number" x="48" y="35" aria-hidden="true">{{ spot }}</text>
                     <text class="spot-symbol" x="48" y="130" aria-hidden="true">—</text>
@@ -66,15 +71,21 @@
                 {% endfor %}
             </svg>
         </div>
-        <p id="map-message" class="map-message" role="status"></p>
-        {% if user %}
-        <section id="reservation-panel" class="reservation-panel"
-                 data-url="{{ url_for('reservations.list_for_account') }}"
-                 data-pay-url="{{ url_for('payments.pay_from_account', session_id=0) }}"
-                 aria-label="My Parking">
-            <h2>My Parking</h2>
+        <dl class="parking-information">
+            <div><dt>Hourly rate</dt><dd>{{ "%.2f"|format(config.TARIFF_BANI_PER_HOUR / 100) }} RON</dd></div>
+            {% for label, seconds in [('Reservation window', config.ARRIVAL_WINDOW_SECONDS), ('Exit grace period', config.EXIT_GRACE_SECONDS)] %}
+            <div><dt>{{ label }}</dt><dd>{% if seconds % 60 == 0 %}{{ seconds // 60 }} min{% else %}{{ seconds }} sec{% endif %}</dd></div>
+            {% endfor %}
+        </dl>
+        <noscript><p>Enable JavaScript to see parking availability.</p></noscript>
+    </main>
+
+    <dialog id="spot-dialog" aria-labelledby="spot-title">
+        {{ dialog_header('Parking spot', 'spot-title') }}
+        <div class="dialog-body">
+            <p id="spot-detail" role="status"></p>
+            {% if user %}
             <form id="reservation-form" action="{{ url_for('reservations.create') }}" method="post" hidden>
-                <h2>Reserve <span id="reservation-spot"></span></h2>
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="spot_number">
                 <fieldset>
@@ -93,27 +104,59 @@
                     <button type="submit">Reserve spot</button>
                 </fieldset>
             </form>
-            <p id="reservation-message" role="status"></p>
-            <p id="reservation-sign-in" hidden><a href="{{ url_for('auth.login') }}">Sign in again</a></p>
-            <div id="reservation-lists">
-                <h2>Active parking sessions</h2>
-                <ul id="active-parking-sessions"></ul>
-                <h2>Active reservations</h2>
-                <ul id="active-reservations"></ul>
-                <h2>Reservation history</h2>
-                <ul id="reservation-history"></ul>
-                <h2>Completed parking sessions</h2>
-                <ul id="completed-parking-sessions"></ul>
-            </div>
-        </section>
-        {% elif auth_enabled %}
-        <p id="reservation-sign-in" hidden><a href="{{ url_for('auth.login') }}">Sign in to reserve this spot</a></p>
-        {% endif %}
-        <noscript><p>Enable JavaScript to see live parking availability.</p></noscript>
-        <nav class="service-links" aria-label="Parking information">
-            <a href="{{ url_for('health') }}">Server and database health</a>
-            <a href="{{ url_for('parking_spots') }}">Parking spots</a>
-        </nav>
-    </main>
+            {% endif %}
+            {% if auth_enabled %}
+            <p id="reservation-sign-in" hidden><a href="{{ url_for('auth.login') }}">Log in to reserve</a></p>
+            {% endif %}
+            <p id="spot-feedback" role="status"></p>
+        </div>
+    </dialog>
+    {% if user %}
+    <div id="reservation-panel" hidden
+         data-url="{{ url_for('reservations.list_for_account') }}"
+         data-pay-url="{{ url_for('payments.pay_from_account', session_id=0) }}"
+         data-archive-url="{{ url_for('vehicles.archive', vehicle_id=0) }}"></div>
+    <dialog id="reservations-dialog" aria-labelledby="reservations-title">
+        {{ dialog_header('My Reservations', 'reservations-title') }}
+        <div class="dialog-body">
+            <p class="account-feedback" role="status"></p>
+            <section class="account-content">
+                <h3>Active reservations</h3><ul id="active-reservations"></ul>
+                <h3>Reservation history</h3><ul id="reservation-history"></ul>
+            </section>
+        </div>
+    </dialog>
+    <dialog id="vehicles-dialog" aria-labelledby="vehicles-title">
+        {{ dialog_header('My Vehicles', 'vehicles-title') }}
+        <div class="dialog-body">
+            <p class="account-feedback" role="status"></p>
+            <section class="account-content">
+                <form id="vehicle-add" method="post" action="{{ url_for('vehicles.add') }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <label>License plate <input name="license_plate" placeholder="CJ12ABC" required></label>
+                    <button type="submit">Add vehicle</button>
+                </form>
+                <h3>Active vehicles</h3><ul id="active-vehicles"></ul>
+                <h3>Archived vehicles</h3><ul id="archived-vehicles"></ul>
+            </section>
+        </div>
+    </dialog>
+    <dialog id="parking-dialog" aria-labelledby="parking-title">
+        {{ dialog_header('My Parking', 'parking-title') }}
+        <div class="dialog-body">
+            <p class="account-feedback" role="status"></p>
+            <section class="account-content">
+                <h3>Active parking sessions</h3><ul id="active-parking-sessions"></ul>
+                <h3>Completed parking sessions</h3><ul id="completed-parking-sessions"></ul>
+            </section>
+        </div>
+    </dialog>
+    {% endif %}
+    {% if auth_enabled %}
+    <dialog id="find-pay-dialog" aria-labelledby="find-pay-title">
+        {{ dialog_header('Find & Pay', 'find-pay-title') }}
+        <div class="dialog-body">{% include "_find_pay.html" %}</div>
+    </dialog>
+    {% endif %}
 </body>
 </html>

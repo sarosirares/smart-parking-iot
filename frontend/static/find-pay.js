@@ -6,6 +6,7 @@ const result = document.querySelector("#find-pay-result");
 const notice = document.querySelector("#find-pay-message");
 const duration = document.querySelector("#payment-duration");
 const grace = document.querySelector("#payment-grace");
+const findPayDialog = lookup.closest("dialog");
 const summaries = {
     unpaid: "Unpaid",
     paid_valid: "Paid",
@@ -16,6 +17,7 @@ let pending = false;
 let refreshTimer;
 let displayTimer;
 let retryAfter = 0;
+let lookupGeneration = 0;
 const REFRESH_MS = 5000;
 
 function formatTime(seconds) {
@@ -100,15 +102,18 @@ async function find(body, expectedReference = null) {
     if (!expectedReference) clearResult();
     notice.textContent = "";
     setPending(true);
+    const generation = lookupGeneration;
     try {
         const started = performance.now();
         const data = await post(lookup, body);
+        if (generation !== lookupGeneration) return;
         if (expectedReference && data.session_reference !== expectedReference) {
             endSession();
             return;
         }
         render(data, (started + performance.now()) / 2);
     } catch (error) {
+        if (generation !== lookupGeneration) return;
         if (expectedReference && error.status === 404) {
             endSession();
         } else {
@@ -152,11 +157,15 @@ payment.addEventListener("submit", async (event) => {
     notice.textContent = "";
     clearTimeout(refreshTimer);
     setPending(true);
+    const generation = lookupGeneration;
     try {
         const started = performance.now();
-        render(await post(payment, body), (started + performance.now()) / 2);
+        const data = await post(payment, body);
+        if (generation !== lookupGeneration) return;
+        render(data, (started + performance.now()) / 2);
         notice.textContent = "Simulated payment recorded.";
     } catch (error) {
+        if (generation !== lookupGeneration) return;
         clearResult();
         notice.textContent = error.name === "TimeoutError"
             ? "Payment could not be confirmed. Look up the plate before trying again."
@@ -168,3 +177,10 @@ payment.addEventListener("submit", async (event) => {
 });
 
 window.addEventListener("focus", updateTimers);
+
+findPayDialog?.addEventListener("close", () => {
+    lookupGeneration += 1;
+    clearResult();
+    lookup.reset();
+    notice.textContent = "";
+});

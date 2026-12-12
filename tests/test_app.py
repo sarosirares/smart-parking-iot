@@ -27,12 +27,22 @@ class AppTests(unittest.TestCase):
         clock.start()
         self.addCleanup(clock.stop)
 
-    def test_index_renders_links(self):
+    def test_welcome_and_guest_parking(self):
+        self.client.application.config.update(
+            SECRET_KEY="welcome-test-only", TARIFF_BANI_PER_HOUR=725,
+            ARRIVAL_WINDOW_SECONDS=120, EXIT_GRACE_SECONDS=75,
+        )
         response = self.client.get("/")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.mimetype, "text/html")
-        for content in (b"Smart Parking", b'/api/health', b'/api/parking/spots'):
+        for content in (b"Smart Parking", b"Log in", b"Create an account", b"Continue as guest"):
             self.assertIn(content, response.data)
+        self.assertNotIn(b"<svg", response.data)
+        parking = self.client.get("/parking").data
+        for content in (b"/api/parking/spots", b"7.25 RON", b"2 min", b"75 sec", b'find-pay-dialog'):
+            self.assertIn(content, parking)
+        for content in (b"My Reservations", b"My Vehicles", b"My Parking", b"Log out", b"/api/health"):
+            self.assertNotIn(content, parking)
 
     def test_health_checks_initialized_database(self):
         response = self.client.get("/api/health")

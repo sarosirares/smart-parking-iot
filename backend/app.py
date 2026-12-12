@@ -63,19 +63,34 @@ def create_app(database_path=database.DEFAULT_DATABASE_PATH):
 
     @app.get("/")
     def index():
-        user = None
-        saved_vehicles = []
+        user = parking_user()
+        if user:
+            return render_parking(user)
+        return render_template("welcome.html", auth_enabled=bool(app.secret_key)), {"Cache-Control": "no-store"}
+
+    def parking_user():
         if app.secret_key and "user_id" in session:
             try:
-                user = auth.current_user(get_db)
-                if user:
-                    saved_vehicles = database.list_vehicles(get_db(), user["id"])
+                return auth.current_user(get_db)
+            except sqlite3.Error:
+                app.logger.warning("Could not load the signed-in account")
+        return None
+
+    @app.get("/parking")
+    def parking():
+        return render_parking(parking_user())
+
+    def render_parking(user):
+        saved_vehicles = []
+        if user:
+            try:
+                saved_vehicles = database.list_vehicles(get_db(), user["id"])
             except sqlite3.Error:
                 app.logger.warning("Could not load the signed-in account")
         return render_template(
             "index.html", auth_enabled=bool(app.secret_key), user=user,
             saved_vehicles=saved_vehicles,
-            csrf_token=auth.csrf_token() if user else None,
+            csrf_token=auth.csrf_token() if app.secret_key else None,
         ), {"Cache-Control": "no-store"}
 
     @app.get("/api/health")

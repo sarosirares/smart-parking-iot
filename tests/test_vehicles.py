@@ -85,6 +85,29 @@ class VehicleRouteTests(unittest.TestCase):
         restored = self.db.execute("SELECT id, created_at, is_archived FROM vehicles WHERE user_id = 1").fetchone()
         self.assertEqual(tuple(restored), (*original, 0))
 
+    def test_dialog_archive_preserves_account_owned_history(self):
+        self.add(self.alice, "CJ12ABC")
+        self.add(self.bob, "CJ12ABC")
+        self.db.execute(
+            "INSERT INTO parking_sessions (user_id, vehicle_id, spot_id, entry_time, exit_time, status, license_plate) "
+            "VALUES (1, 1, 1, 10, 20, 'completed', 'CJ12ABC')"
+        )
+        headers = {"Accept": "application/json"}
+        self.assertEqual(self.guest.post("/vehicles", headers=headers).status_code, 401)
+        self.assertEqual(self.alice.post("/vehicles/1/archive", headers=headers).status_code, 400)
+        response = self.alice.post("/vehicles/1/archive", headers=headers, data={"csrf_token": self.token(self.alice)})
+        self.assertEqual(response.get_json(), {"ok": True})
+        account = self.alice.get("/api/reservations").get_json()
+        self.assertEqual(account["vehicles"], [])
+        self.assertEqual(account["archived_vehicles"], [{"id": 1, "license_plate": "CJ12ABC"}])
+        self.assertEqual([visit["id"] for visit in account["parking_sessions"]], [1])
+        self.assertEqual(self.bob.get("/api/reservations").get_json()["parking_sessions"], [])
+        response = self.alice.post("/vehicles", headers=headers, data={
+            "csrf_token": self.token(self.alice), "license_plate": "CJ12ABC",
+        })
+        self.assertEqual(response.get_json(), {"ok": True})
+        self.assertEqual(self.alice.get("/api/reservations").get_json()["vehicles"], [{"id": 1, "license_plate": "CJ12ABC"}])
+
     def test_archiving_with_an_unfinished_session_returns_conflict(self):
         self.add(self.alice, "CJ12ABC")
         self.db.execute(

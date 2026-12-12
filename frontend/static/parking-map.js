@@ -6,8 +6,12 @@ const counter = document.querySelector("#availability");
 const message = document.querySelector("#map-message");
 const reservationPanel = document.querySelector("#reservation-panel");
 const reservationForm = document.querySelector("#reservation-form");
+const spotDialog = document.querySelector("#spot-dialog");
+const spotDetail = document.querySelector("#spot-detail");
+const spotFeedback = document.querySelector("#spot-feedback");
+const accountFeedback = document.querySelectorAll(".account-feedback");
+const vehicleForm = document.querySelector("#vehicle-add");
 const signIn = document.querySelector("#reservation-sign-in");
-const reservationMessage = document.querySelector("#reservation-message");
 const activeList = document.querySelector("#active-reservations");
 const historyList = document.querySelector("#reservation-history");
 const activeSessions = document.querySelector("#active-parking-sessions");
@@ -19,6 +23,8 @@ const labels = new Map([
     ["unknown", "Unknown"],
 ]);
 let selectedSpot = null;
+let online = false;
+let vehicleDetailsSnapshot = "";
 let mutationPending = false;
 let sessionExpired = false;
 let mapRequest = 0;
@@ -32,23 +38,30 @@ function showMessage(text) {
 }
 
 function selectBay(bay) {
-    if (mutationPending || bay.dataset.status !== "available") return;
-    selectedSpot = selectedSpot === bay.dataset.spot ? null : bay.dataset.spot;
+    if (mutationPending) return;
+    selectedSpot = bay.dataset.spot;
+    spotFeedback.textContent = "";
+    reservationForm?.reset();
     syncSelection();
-    showMessage(selectedSpot ? `${selectedSpot} selected` : "");
+    spotDialog.showModal();
 }
 
 function syncSelection() {
-    for (const candidate of bays) {
-        candidate.setAttribute("aria-pressed", String(candidate.dataset.spot === selectedSpot));
+    const bay = bays.find(candidate => candidate.dataset.spot === selectedSpot);
+    const available = online && bay?.dataset.status === "available";
+    if (bay) {
+        document.querySelector("#spot-title").textContent = selectedSpot;
+        spotDetail.textContent = online ? labels.get(bay.dataset.status) : "Parking status unavailable.";
     }
     if (reservationForm) {
-        reservationForm.hidden = !selectedSpot || sessionExpired;
+        reservationForm.hidden = !available || sessionExpired || mutationPending;
         reservationForm.elements.spot_number.value = selectedSpot || "";
-        document.querySelector("#reservation-spot").textContent = selectedSpot || "";
-    } else if (signIn) {
-        signIn.hidden = !selectedSpot;
     }
+    if (signIn) signIn.hidden = !available || Boolean(reservationForm && !sessionExpired);
+}
+
+for (const button of document.querySelectorAll("[data-dialog]")) {
+    button.addEventListener("click", () => document.getElementById(button.dataset.dialog).showModal());
 }
 
 for (const bay of bays) {
@@ -61,40 +74,30 @@ for (const bay of bays) {
     });
 }
 
-function renderSpots(spots, online) {
+function renderSpots(spots, connected) {
+    online = connected;
     const statuses = new Map(spots.map(({spot_number, status}) => [spot_number, status]));
     let available = 0;
-    let selectionLost = false;
-
     for (const bay of bays) {
         const spot = bay.dataset.spot;
-        const reported = statuses.get(spot);
-        const status = labels.has(reported) ? reported : "unknown";
-        const selectable = status === "available";
-        if (selectable) available += 1;
-        if (!selectable && selectedSpot === spot) {
-            selectedSpot = null;
-            selectionLost = true;
+        const status = statuses.get(spot);
+        if (!online) {
+            bay.setAttribute("aria-label", `${spot}, status unavailable`);
+            continue;
         }
-        bay.dataset.status = status;
-        bay.setAttribute("tabindex", selectable ? "0" : "-1");
-        bay.setAttribute("aria-disabled", String(!selectable));
-        bay.setAttribute("aria-pressed", String(selectedSpot === spot));
-        bay.setAttribute("aria-label", `${spot}, ${labels.get(status).toLowerCase()}`);
-        bay.querySelector(".spot-status").textContent = labels.get(status);
-        bay.querySelector(".spot-symbol").textContent = status === "unknown" ? "—" : "P";
+        const label = labels.get(status) || "Unknown";
+        bay.dataset.status = labels.has(status) ? status : "unknown";
+        if (status === "available") available += 1;
+        bay.setAttribute("aria-label", `${spot}, ${label.toLowerCase()}`);
+        bay.querySelector(".spot-status").textContent = label;
+        bay.querySelector(".spot-symbol").textContent = label === "Unknown" ? "—" : "P";
     }
 
+    map.classList.toggle("disconnected", !online);
     const availability = `${online ? available : "—"} / ${bays.length} available`;
     if (counter.textContent !== availability) counter.textContent = availability;
+    showMessage(online ? "Connected" : "Disconnected");
     syncSelection();
-    if (!online) {
-        showMessage("Live parking status is unavailable.");
-    } else if (selectionLost) {
-        showMessage("The selected spot is no longer available.");
-    } else if (message.textContent === "Live parking status is unavailable.") {
-        showMessage("");
-    }
 }
 
 async function requestJson(url, options = {}, timeoutMs = 5000) {
@@ -124,15 +127,20 @@ async function refreshSpots() {
 
 function showExpiredSession() {
     sessionExpired = true;
-    document.querySelector("#reservation-lists").hidden = true;
+    for (const section of document.querySelectorAll(".account-content")) section.hidden = true;
+    for (const list of document.querySelectorAll("#active-vehicles, #archived-vehicles")) list.replaceChildren();
     activeList.replaceChildren();
     historyList.replaceChildren();
     activeSessions.replaceChildren();
     completedSessions.replaceChildren();
     reservationForm.reset();
     reservationForm.elements.vehicle_id.replaceChildren();
-    signIn.hidden = false;
-    reservationMessage.textContent = "Your session has ended. Sign in to manage your parking.";
+    for (const feedback of [...accountFeedback, spotFeedback]) {
+        const link = document.createElement("a");
+        link.href = signIn.querySelector("a").href;
+        link.textContent = "Log in again";
+        feedback.replaceChildren("Your session has ended. ", link);
+    }
     syncSelection();
 }
 
@@ -147,6 +155,65 @@ function updateVehicles(vehicles) {
         select.add(new Option(vehicle.license_plate, vehicle.id));
     }
     if (vehicles.some(vehicle => String(vehicle.id) === selected)) select.value = selected;
+}
+
+function renderVehicles(data) {
+    const snapshot = JSON.stringify([
+        data.vehicles, data.archived_vehicles, data.reservations,
+        data.parking_sessions.map(({license_plate, entry_time, exit_time}) => [license_plate, entry_time, exit_time]),
+    ]);
+    if (snapshot === vehicleDetailsSnapshot) return;
+    vehicleDetailsSnapshot = snapshot;
+    for (const [selector, vehicles, archived] of [
+        ["#active-vehicles", data.vehicles, false],
+        ["#archived-vehicles", data.archived_vehicles, true],
+    ]) {
+        const list = document.querySelector(selector);
+        list.replaceChildren();
+        if (!vehicles.length) {
+            const item = document.createElement("li");
+            item.textContent = archived ? "No archived vehicles." : "No active vehicles.";
+            list.append(item);
+        }
+        for (const vehicle of vehicles) {
+            const sessions = data.parking_sessions.filter(session => session.license_plate === vehicle.license_plate);
+            const reservations = data.reservations.filter(reservation => reservation.license_plate === vehicle.license_plate);
+            const item = document.createElement("li");
+            const status = archived ? "Archived" : sessions.some(session => session.exit_time === null) ? "Parking"
+                : reservations.some(reservation => reservation.status === "active") ? "Reserved" : "No current allocation";
+            item.textContent = `${vehicle.license_plate} · ${status}`;
+            if (!archived) {
+                const button = document.createElement("button");
+                button.type = "button";
+                button.dataset.archiveVehicle = vehicle.id;
+                button.textContent = "Archive";
+                button.setAttribute("aria-label", `Archive ${vehicle.license_plate}`);
+                item.append(button);
+            }
+            const details = document.createElement("details");
+            const title = document.createElement("summary");
+            title.textContent = "Parking history";
+            const history = document.createElement("ul");
+            for (const session of sessions) {
+                const visit = document.createElement("li");
+                const entry = new Date(session.entry_time * 1000).toLocaleString("en-GB");
+                visit.textContent = `${session.spot_number} · Entered ${entry}`;
+                if (session.exit_time !== null) {
+                    const exit = new Date(session.exit_time * 1000).toLocaleString("en-GB");
+                    visit.append(` · Exited ${exit}`);
+                }
+                history.append(visit);
+            }
+            if (!sessions.length) {
+                const visit = document.createElement("li");
+                visit.textContent = "No parking sessions.";
+                history.append(visit);
+            }
+            details.append(title, history);
+            item.append(details);
+            list.append(item);
+        }
+    }
 }
 
 function renderReservations(reservations) {
@@ -290,45 +357,55 @@ async function refreshReservations() {
         if (!response.ok || !Number.isInteger(data?.server_now)) throw new Error("Invalid reservation response");
         serverClock = {seconds: data.server_now, measuredAt: (started + performance.now()) / 2};
         updateVehicles(data.vehicles);
+        renderVehicles(data);
         renderReservations(data.reservations);
         renderParkingSessions(data.parking_sessions, data.server_now);
         updateCountdowns();
-        if (reservationMessage.textContent === "Could not refresh reservations.") reservationMessage.textContent = "";
+        for (const feedback of accountFeedback) {
+            if (feedback.textContent === "Could not refresh your account.") feedback.textContent = "";
+        }
     } catch {
-        if (request === reservationRequest) reservationMessage.textContent = "Could not refresh reservations.";
+        if (request === reservationRequest) {
+            for (const feedback of accountFeedback) feedback.textContent = "Could not refresh your account.";
+        }
     }
 }
 
-async function submitMutation(url, body, action) {
+async function submitMutation(url, body, action, feedback) {
     if (mutationPending || sessionExpired) return;
     mutationPending = true;
     // Ignore any read started before this write. A fresh read follows the response.
     mapRequest += 1;
     reservationRequest += 1;
     reservationForm.querySelector("fieldset").disabled = true;
+    const vehicleButtons = vehicleForm.closest("dialog").querySelectorAll('button:not(.quiet)');
+    for (const button of vehicleButtons) button.disabled = true;
     updateCountdowns();
     try {
-        const {response, data} = await requestJson(url, {method: "POST", body}, 10000);
+        const {response, data} = await requestJson(url, {method: "POST", body, headers: {Accept: "application/json"}}, 10000);
         if (response.status === 401) {
             showExpiredSession();
         } else if (!response.ok) {
-            reservationMessage.textContent = data?.error || "Could not update your parking.";
+            feedback.textContent = data?.error || "Could not update your parking.";
         } else {
-            reservationMessage.textContent = {
+            feedback.textContent = {
                 reserve: "Spot reserved.", cancel: "Reservation cancelled.", pay: "Simulated payment recorded.",
+                add: "Vehicle saved.", archive: "Vehicle archived.",
             }[action];
             if (action === "reserve") {
-                selectedSpot = null;
                 reservationForm.reset();
-                syncSelection();
-                showMessage("");
+                reservationForm.hidden = true;
+                online = false; // Wait for a fresh map after changing this spot.
+            } else if (action === "add") {
+                vehicleForm.reset();
             }
         }
     } catch {
-        reservationMessage.textContent = "Could not confirm the update. Check My Parking before retrying.";
+        feedback.textContent = "Could not confirm the update. Check My Parking before retrying.";
     } finally {
         mutationPending = false;
         reservationForm.querySelector("fieldset").disabled = false;
+        for (const button of vehicleButtons) button.disabled = false;
         refreshSpots();
         refreshReservations();
     }
@@ -340,14 +417,14 @@ if (reservationForm) {
     plateInput.addEventListener("input", () => { if (plateInput.value.trim()) vehicleSelect.value = ""; });
     reservationForm.addEventListener("submit", (event) => {
         event.preventDefault();
-        if (selectedSpot) submitMutation(reservationForm.action, new FormData(reservationForm), "reserve");
+        if (!reservationForm.hidden && online) submitMutation(reservationForm.action, new FormData(reservationForm), "reserve", spotFeedback);
     });
     activeList.addEventListener("click", (event) => {
         const id = event.target.dataset.reservationId;
         if (!id) return;
         const body = new FormData();
         body.set("csrf_token", reservationForm.elements.csrf_token.value);
-        submitMutation(`${reservationPanel.dataset.url}/${id}/cancel`, body, "cancel");
+        submitMutation(`${reservationPanel.dataset.url}/${id}/cancel`, body, "cancel", activeList.closest("dialog").querySelector(".account-feedback"));
     });
     activeSessions.addEventListener("click", (event) => {
         const {paySession, quote} = event.target.dataset;
@@ -356,7 +433,20 @@ if (reservationForm) {
         body.set("csrf_token", reservationForm.elements.csrf_token.value);
         body.set("quote", quote);
         const url = reservationPanel.dataset.payUrl.replace("/0/pay", `/${paySession}/pay`);
-        submitMutation(url, body, "pay");
+        submitMutation(url, body, "pay", activeSessions.closest("dialog").querySelector(".account-feedback"));
+    });
+    const vehicleFeedback = vehicleForm.closest("dialog").querySelector(".account-feedback");
+    vehicleForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        submitMutation(vehicleForm.action, new FormData(vehicleForm), "add", vehicleFeedback);
+    });
+    document.querySelector("#active-vehicles").addEventListener("click", (event) => {
+        const id = event.target.dataset.archiveVehicle;
+        if (!id) return;
+        const body = new FormData();
+        body.set("csrf_token", vehicleForm.elements.csrf_token.value);
+        const url = reservationPanel.dataset.archiveUrl.replace("/0/archive", `/${id}/archive`);
+        submitMutation(url, body, "archive", vehicleFeedback);
     });
     refreshReservations();
     setInterval(refreshReservations, 10000);

@@ -46,12 +46,15 @@ def create_blueprint(get_db):
         now = int(time.time())
         user_id = g.reservation_user["id"]
         connection = get_db()
+        vehicles = database.list_vehicles(connection, user_id, include_archived=True)
         return jsonify(
             server_now=now,
             reservations=[dict(row) for row in database.list_reservations(connection, user_id, now)],
             parking_sessions=payments.account_sessions(connection, user_id, now),
             vehicles=[{"id": row["id"], "license_plate": row["license_plate"]}
-                      for row in database.list_vehicles(connection, user_id)],
+                      for row in vehicles if not row["is_archived"]],
+            archived_vehicles=[{"id": row["id"], "license_plate": row["license_plate"]}
+                               for row in vehicles if row["is_archived"]],
         )
 
     @reservations.post("")
