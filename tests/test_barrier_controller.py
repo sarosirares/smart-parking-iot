@@ -5,7 +5,7 @@ from collections import deque
 from pathlib import Path
 from queue import Queue, SimpleQueue
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 from backend import database, parking_sessions
@@ -529,6 +529,53 @@ class BarrierRoutingTests(unittest.TestCase):
             release_inference.set()
             worker.close()
         self.assertTrue(camera_closed.is_set())
+
+    def test_recognition_limits_inference_starts_and_cancels_during_wait(self):
+        clock = Mock(return_value=100.0)
+        starts = []
+
+        def inference(_frame):
+            starts.append(clock())
+            return [], None if len(starts) == 1 else "CJ12ABC", 0
+
+        def advance_clock(seconds):
+            clock.return_value += seconds
+
+        camera = SimpleNamespace(capture_array=Mock(return_value="frame"), close=lambda: None)
+        with patch("camera.recognition_worker.time", SimpleNamespace(monotonic=clock)):
+            worker = RecognitionWorker(
+                camera_factory=lambda: camera,
+                engine_factory=lambda: SimpleNamespace(reset_attempt=lambda: None, process_frame=inference),
+            )
+            try:
+                first = RecognitionAttempt("entry", 105)
+                first.cancelled.wait = advance_clock
+                self.assertTrue(worker.submit(first))
+                self.assertEqual(worker.results.get(timeout=2), (first, "CJ12ABC"))
+
+                cancelled = RecognitionAttempt("exit", 105)
+                cancellation_checked = Event()
+
+                def cancel_during_wait(_seconds):
+                    cancelled.cancelled.set()
+                    cancellation_checked.set()
+
+                cancelled.cancelled.wait = cancel_during_wait
+                self.assertTrue(worker.submit(cancelled))
+                self.assertTrue(cancellation_checked.wait(2))
+                self.assertEqual(camera.capture_array.call_count, 2)
+
+                last = RecognitionAttempt("exit", 105)
+                last.cancelled.wait = advance_clock
+                self.assertTrue(worker.submit(last))
+                self.assertEqual(worker.results.get(timeout=2), (last, "CJ12ABC"))
+            finally:
+                worker.close()
+
+        self.assertEqual(camera.capture_array.call_count, 3)
+        self.assertEqual(len(starts), 3)
+        for earlier, later in zip(starts, starts[1:]):
+            self.assertGreaterEqual(later, earlier + 0.2)
 
     def test_interleaved_sensor_frames_and_wrong_reply_do_not_consume_ack(self):
         lane_events, bay_updates = [], []
