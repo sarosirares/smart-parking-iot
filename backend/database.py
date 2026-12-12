@@ -1,5 +1,6 @@
 """SQLite connection setup and atomic parking allocation operations."""
 
+import os
 import re
 import sqlite3
 import time
@@ -136,6 +137,21 @@ class ReservationConflict(ValueError):
     """The selected spot or reservation is no longer available for the action."""
 
 
+def sensor_cutoff(now):
+    value = os.environ.get("SMART_PARKING_SENSOR_MAX_AGE_SECONDS")
+    if value is None:
+        return None  # Manual previews and simulators can use untimed readings.
+    if not re.fullmatch(r"[0-9]{1,10}", value) or not 1 <= int(value) <= 2**31 - 1:
+        raise ValueError("SMART_PARKING_SENSOR_MAX_AGE_SECONDS must be an integer from 1 to 2147483647.")
+    return now - int(value)
+
+
+def current_sensor_reading(row, cutoff):
+    if cutoff is not None and (row["updated_at"] is None or row["updated_at"] <= cutoff):
+        return None
+    return row["is_occupied"]
+
+
 def list_vehicles(connection, user_id, *, include_archived=False):
     """List the account's selectable vehicles, optionally including archived ones."""
     return connection.execute(
@@ -239,9 +255,9 @@ def _insert_reservation(connection, user_id, vehicle_id, spot_id, now, arrival_w
     if get_selectable_vehicle(connection, user_id, vehicle_id) is None:
         raise ValueError("Select an active vehicle from your account")
     spot = connection.execute(
-        "SELECT is_occupied FROM parking_spots WHERE id = ?", (spot_id,)
+        "SELECT is_occupied, updated_at FROM parking_spots WHERE id = ?", (spot_id,)
     ).fetchone()
-    if spot is None or spot["is_occupied"] != 0:
+    if spot is None or current_sensor_reading(spot, sensor_cutoff(now)) != 0:
         raise ReservationConflict("Parking spot must have a confirmed free reading")
 
     # The indexes and triggers check logical availability inside the write lock.

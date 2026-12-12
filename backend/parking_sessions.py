@@ -39,7 +39,7 @@ def find_valid_reservation(connection, raw_plate, *, now=None):
         now = int(time.time())
     return connection.execute(
         """
-        SELECT r.id, r.user_id, r.vehicle_id, r.spot_id, r.expires_at, p.is_occupied
+        SELECT r.id, r.user_id, r.vehicle_id, r.spot_id, r.expires_at, p.is_occupied, p.updated_at
         FROM reservations AS r
         JOIN vehicles AS v ON v.id = r.vehicle_id
         JOIN parking_spots AS p ON p.id = r.spot_id
@@ -58,6 +58,7 @@ def select_guest_spot(connection, *, now=None):
         """
         SELECT p.id, p.spot_number FROM parking_spots AS p
         WHERE p.is_occupied = 0
+          AND (?2 IS NULL OR p.updated_at > ?2)
           AND NOT EXISTS (
               SELECT 1 FROM reservations AS r WHERE r.spot_id = p.id AND r.status = 'active'
                 AND r.expires_at > ?1
@@ -71,7 +72,7 @@ def select_guest_spot(connection, *, now=None):
           )
         ORDER BY p.spot_number LIMIT 1
         """,
-        (now,),
+        (now, database.sensor_cutoff(now)),
     ).fetchone()
 
 
@@ -118,7 +119,7 @@ def _entry_assignment(connection, plate, now):
         raise EntryConflict("This plate already has an unfinished session.")
     reservation = find_valid_reservation(connection, plate, now=now)
     if reservation is not None:
-        if reservation["is_occupied"] != 0:
+        if database.current_sensor_reading(reservation, database.sensor_cutoff(now)) != 0:
             raise EntryConflict("The reserved spot does not have a confirmed free reading.")
         return EntryAssignment(plate, reservation["spot_id"], reservation["id"], reservation["expires_at"])
     spot = select_guest_spot(connection, now=now)

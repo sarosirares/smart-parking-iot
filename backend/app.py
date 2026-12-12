@@ -16,6 +16,7 @@ STATIC_DIR = TEMPLATE_DIR.parent / "static"
 
 
 def create_app(database_path=database.DEFAULT_DATABASE_PATH):
+    database.sensor_cutoff(0)  # Validate the optional hardware freshness setting.
     app = Flask(__name__, template_folder=str(TEMPLATE_DIR), static_folder=str(STATIC_DIR))
     app.config.update(
         DATABASE_PATH=Path(database_path),
@@ -88,6 +89,7 @@ def create_app(database_path=database.DEFAULT_DATABASE_PATH):
 
     @app.get("/api/parking/spots")
     def parking_spots():
+        now = int(time.time())
         try:
             rows = get_db().execute(
                 """
@@ -105,18 +107,19 @@ def create_app(database_path=database.DEFAULT_DATABASE_PATH):
                 FROM parking_spots AS p
                 ORDER BY p.spot_number
                 """,
-                (int(time.time()),),
+                (now,),
             ).fetchall()
         except sqlite3.Error:
             app.logger.error("Could not read parking spots")
             return jsonify(error="database_unavailable"), 503
-        return jsonify(spots=[_serialize_spot(row) for row in rows])
+        cutoff = database.sensor_cutoff(now)
+        return jsonify(spots=[_serialize_spot(row, cutoff) for row in rows])
 
     return app
 
 
-def _serialize_spot(row):
-    reading = row["is_occupied"]
+def _serialize_spot(row, cutoff):
+    reading = database.current_sensor_reading(row, cutoff)
     if reading == 1:
         status = "occupied"
     elif row["is_allocated"]:
@@ -130,7 +133,7 @@ def _serialize_spot(row):
         "id": row["id"],
         "spot_number": row["spot_number"],
         "is_occupied": None if reading is None else bool(reading),
-        "updated_at": row["updated_at"],
+        "updated_at": row["updated_at"] if reading is not None else None,
         "status": status,
         "is_available": status == "available",
     }

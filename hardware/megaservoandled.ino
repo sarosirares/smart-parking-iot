@@ -5,7 +5,7 @@
 #include <ctype.h>
 
 // --- Barrier Configuration ---
-const uint8_t SERVO_PINS[2] = {9, 10};
+const uint8_t SERVO_PINS[2] = {52, 53};
 const int BARRIER_CLOSED[2] = {0, 0};    // Adjust after calibration
 const int BARRIER_OPEN[2]   = {90, 90};  // Adjust after calibration
 Servo barriers[2];
@@ -41,6 +41,9 @@ const int EXIT_THRESHOLD_CM = 10;   // Car detected if closer than 10 cm
 const int SPOT_THRESHOLD_CM = 10;   // Car parked if closer than 10 cm
 const int HYSTERESIS_CM     = 3;    // Must clear beyond threshold + 3 cm to reset
 const uint8_t CONFIRM_READS = 2;    // Consecutive reads needed to flip state
+const unsigned long ULTRASONIC_POLL_MS = 50;  // One sensor per interval
+const unsigned long ECHO_TIMEOUT_US = 6000;
+const int NO_ECHO_CM = 999;  // Keep the existing DIST diagnostic sentinel
 
 struct UltrasonicSensor {
   uint8_t trigPin;
@@ -60,10 +63,14 @@ UltrasonicSensor usSensors[5] = {
   {42, 43, SPOT_THRESHOLD_CM, false,  3, false, 0}   // Spot 3
 };
 
+bool spotKnown[4] = {false, false, false, false};
+bool spotCandidate[4] = {false, false, false, false};
+
 // --- Serial Receive Buffer ---
 const size_t BUF_SIZE = 64;
 char rxBuf[BUF_SIZE];
 size_t rxIdx = 0;
+bool rxOverflow = false;
 
 // --- LCD Helpers ---
 void printPaddedLine(uint8_t row, const char* text, size_t len) {
@@ -115,20 +122,66 @@ int readDistanceCm(uint8_t trigPin, uint8_t echoPin) {
   delayMicroseconds(10);
   digitalWrite(trigPin, LOW);
 
-  unsigned long duration = pulseIn(echoPin, HIGH, 6000);  // ~100 cm max
-  if (duration == 0) return 999;
+  unsigned long duration = pulseIn(echoPin, HIGH, ECHO_TIMEOUT_US);
+  if (duration == 0) return NO_ECHO_CM;
   return (int)(duration * 0.0343f / 2.0f);
+}
+
+void publishSpot(const UltrasonicSensor &s) {
+  Serial.print("EVT SPOT ");
+  Serial.print(s.spotId);
+  Serial.print(" ");
+  if (spotKnown[s.spotId]) {
+    Serial.println(s.occupied ? '1' : '0');
+  } else {
+    Serial.println('?');
+  }
+}
+
+void updateParkingSpot(UltrasonicSensor &s, int dist) {
+  const int spot = s.spotId;
+  // Provisional until the prototype confirms that an empty bay returns a far echo.
+  if (dist == NO_ECHO_CM || dist == 0) {
+    s.streak = 0;
+    if (spotKnown[spot]) {
+      spotKnown[spot] = false;
+      publishSpot(s);
+    }
+    return;
+  }
+  const int threshold = s.thresholdCm + (spotKnown[spot] && s.occupied ? HYSTERESIS_CM : 0);
+  const bool detected = dist <= threshold;
+  if (spotKnown[spot] && detected == s.occupied) {
+    s.streak = 0;
+    return;
+  }
+  if (s.streak == 0 || spotCandidate[spot] != detected) {
+    spotCandidate[spot] = detected;
+    s.streak = 0;
+  }
+  if (++s.streak >= CONFIRM_READS) {
+    s.occupied = detected;
+    spotKnown[spot] = true;
+    s.streak = 0;
+    publishSpot(s);
+  }
 }
 
 void checkUltrasonics() {
   static unsigned long lastPollMs = 0;
   static uint8_t idx = 0;
 
-  if (millis() - lastPollMs < 50) return;  // 1 sensor every 50 ms (no crosstalk)
+  if (millis() - lastPollMs < ULTRASONIC_POLL_MS) return;
   lastPollMs = millis();
 
   UltrasonicSensor &s = usSensors[idx];
   int dist = readDistanceCm(s.trigPin, s.echoPin);
+  idx = (idx + 1) % 5;
+
+  if (!s.isExit) {
+    updateParkingSpot(s, dist);
+    return;
+  }
 
   bool detected = s.occupied
                     ? (dist <= (s.thresholdCm + HYSTERESIS_CM))
@@ -140,21 +193,13 @@ void checkUltrasonics() {
       s.occupied = detected;
       s.streak = 0;
 
-      if (s.isExit) {
-        Serial.print("EVT EXIT ");
-        Serial.println(s.occupied ? 1 : 0);
-      } else {
-        Serial.print("EVT SPOT ");
-        Serial.print(s.spotId);
-        Serial.print(" ");
-        Serial.println(s.occupied ? 1 : 0);
-      }
+      Serial.print("EVT EXIT ");
+      Serial.println(s.occupied ? 1 : 0);
     }
   } else {
     s.streak = 0;
   }
 
-  idx = (idx + 1) % 5;
 }
 
 // --- Spot LED Control ---
@@ -194,6 +239,28 @@ void handleCommand(char* line) {
 
   if (strcmp(cmd, "PING") == 0) {
     Serial.println("PONG");
+    return;
+  }
+
+  if (strcmp(cmd, "STATE") == 0) {
+    const char* requestId = strtok(nullptr, " \t");
+    if (!requestId || strlen(requestId) != 8 || strtok(nullptr, " \t")) {
+      Serial.println("ERR STATE_ARGS");
+      return;
+    }
+    for (uint8_t i = 0; i < 8; i++) {
+      if (!isxdigit((unsigned char)requestId[i])) {
+        Serial.println("ERR STATE_ARGS");
+        return;
+      }
+    }
+    Serial.print("OK STATE ");
+    Serial.print(requestId);
+    for (uint8_t spot = 0; spot < 4; spot++) {
+      Serial.print(" ");
+      Serial.print(spotKnown[spot] ? (usSensors[spot + 1].occupied ? '1' : '0') : '?');
+    }
+    Serial.println();
     return;
   }
 
@@ -298,7 +365,7 @@ void setup() {
     pinMode(SPOTS[i].red, OUTPUT);
     pinMode(SPOTS[i].green, OUTPUT);
     pinMode(SPOTS[i].blue, OUTPUT);
-    setSpotState(i, "FREE");
+    setSpotState(i, "OFF");
   }
 
   for (int i = 0; i < 5; i++) {
@@ -308,7 +375,7 @@ void setup() {
   }
 
   lcd.begin(16, 2);
-  updateLcd("PARKING READY|SPOTS FREE: 4");
+  updateLcd("PARKING READY|SENSORS SYNC");
 
   Serial.println("READY");
 }
@@ -323,14 +390,17 @@ void loop() {
 
     if (c == '\n') {
       rxBuf[rxIdx] = '\0';
-      if (rxIdx > 0) {
+      if (!rxOverflow && rxIdx > 0) {
         handleCommand(rxBuf);
       }
       rxIdx = 0;
+      rxOverflow = false;
+    } else if (rxOverflow) {
+      continue;
     } else if (rxIdx < BUF_SIZE - 1) {
       rxBuf[rxIdx++] = c;
     } else {
-      rxIdx = 0;
+      rxOverflow = true;
       Serial.println("ERR OVERFLOW");
     }
   }

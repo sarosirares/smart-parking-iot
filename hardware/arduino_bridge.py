@@ -1,11 +1,14 @@
 import glob
+import re
+import secrets
 import threading
 import time
-import serial
 
 
 class ArduinoBridge:
     def __init__(self, port: str | None = None, baud: int = 115200, on_beam=None):
+        import serial
+
         self.port = port or self._find_port()
         self.baud = baud
         self.on_beam = on_beam
@@ -33,7 +36,7 @@ class ArduinoBridge:
         while not self._stop:
             try:
                 line = self._ser.readline().decode(errors="ignore").strip()
-            except serial.SerialException:
+            except OSError:
                 time.sleep(0.5)
                 continue
 
@@ -49,3 +52,90 @@ class ArduinoBridge:
     def close(self) -> None:
         self._stop = True
         self._ser.close()
+
+
+SPOT_NUMBERS = ("P1", "P2", "P3", "P4")
+READINGS = {"0": False, "1": True, "?": None}
+SPOT_EVENT = re.compile(r"EVT SPOT ([0-3]) ([01?])")
+
+
+class SpotSerialMonitor:
+    """Read spot events and snapshots over an already opened serial link."""
+
+    def __init__(self, port, publish, stop, *, snapshot_interval, reply_timeout):
+        self.port = port
+        self.publish = publish
+        self.stop = stop
+        self.snapshot_interval = snapshot_interval
+        self.reply_timeout = reply_timeout
+        self.buffer = bytearray()
+        self.discard_frame = False
+
+    def run(self):
+        self._synchronize(accept_events=False)
+        next_sync = time.monotonic() + self.snapshot_interval
+        while not self.stop.is_set():
+            if time.monotonic() >= next_sync:
+                self._synchronize(accept_events=True)
+                next_sync = time.monotonic() + self.snapshot_interval
+            else:
+                self._dispatch(self._read_line(), accept_events=True)
+
+    def _synchronize(self, *, accept_events):
+        self._send("PING")
+        if self._await(lambda line: line == "PONG", accept_events) is None:
+            return
+        request_id = secrets.token_hex(4)
+        self._send(f"STATE {request_id}")
+        prefix = f"OK STATE {request_id} "
+        reply = self._await(
+            lambda line: re.fullmatch(re.escape(prefix) + r"[01?]( [01?]){3}", line),
+            accept_events,
+        )
+        if reply is not None:
+            self.publish(dict(zip(SPOT_NUMBERS, (READINGS[token] for token in reply[len(prefix):].split()))))
+
+    def _send(self, command):
+        data = (command + "\n").encode("ascii")
+        if self.port.write(data) != len(data):
+            raise OSError("Incomplete serial command write")
+
+    def _await(self, matches, accept_events):
+        deadline = time.monotonic() + self.reply_timeout
+        while not self.stop.is_set() and time.monotonic() < deadline:
+            line = self._read_line()
+            if matches(line):
+                return line
+            if line == "ERR UNKNOWN_CMD":
+                raise OSError("Arduino did not recognize the sensor snapshot command")
+            self._dispatch(line, accept_events)
+        if not self.stop.is_set():
+            raise OSError("Timed out waiting for an Arduino reply")
+        return None
+
+    def _dispatch(self, line, accept_events):
+        if line == "READY":
+            raise OSError("Arduino restarted; sensor synchronization required")
+        event = SPOT_EVENT.fullmatch(line)
+        if accept_events and event:
+            spot_id, reading = event.groups()
+            self.publish({SPOT_NUMBERS[int(spot_id)]: READINGS[reading]})
+
+    def _read_line(self):
+        # A read timeout can split a line. Keep fragments, and discard an
+        # oversized frame through its newline so a suffix cannot become an event.
+        chunk = self.port.read_until(b"\n", size=64)
+        complete = chunk.endswith(b"\n")
+        if self.discard_frame or len(self.buffer) + len(chunk) > 64:
+            self.buffer.clear()
+            self.discard_frame = not complete
+            return ""
+        self.buffer.extend(chunk)
+        if not complete:
+            return ""
+        frame = bytes(self.buffer)
+        self.buffer.clear()
+        try:
+            return frame.decode("ascii").rstrip("\r\n")
+        except UnicodeDecodeError:
+            return ""
