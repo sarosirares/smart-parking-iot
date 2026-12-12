@@ -67,6 +67,7 @@ class RecognitionWorker:
         try:
             engine = self.engine_factory()
             camera = self.camera_factory()
+            next_inference = 0.0
             while not self.stop.is_set():
                 try:
                     attempt = self.jobs.get(timeout=0.1)
@@ -74,9 +75,14 @@ class RecognitionWorker:
                     continue
                 engine.reset_attempt()
                 while not self.stop.is_set() and attempt.is_current():
+                    now = time.monotonic()
+                    if now < next_inference:
+                        attempt.cancelled.wait(min(next_inference - now, attempt.deadline - now, 0.05))
+                        continue
                     frame = camera.capture_array()
                     if self.stop.is_set() or not attempt.is_current():
                         break
+                    next_inference = time.monotonic() + 0.2
                     _, plate, _ = engine.process_frame(frame)
                     if plate:
                         if not self.stop.is_set() and attempt.is_current():
