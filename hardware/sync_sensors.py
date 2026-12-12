@@ -65,23 +65,29 @@ class IndicatorSync:
             return
         self.messages.append((event, lane, plate, spot_id))
 
+    def show_custom_message(self, first, second):
+        self.messages.append(("custom", first, second, None))
+
     def show_message(self, now):
         if self.message_in_flight or now < self.message_until or not self.messages:
             return False
         event, lane, plate, spot_id = self.messages.popleft()
-        first = lane.upper() if lane else "ENTRY / EXIT"
-        if plate:
-            first = f"{first} {plate}"
-        if event == "authorized":
-            spot = self.spot_names.get(spot_id)
-            if lane == "exit":
-                second = "Have a nice day!"
-            elif spot in SPOT_NUMBERS:
-                second = f"Welcome! Park {spot}"
-            else:
-                second = "Entry authorized"
+        if event == "custom":
+            first, second = lane, plate
         else:
-            second = LCD_MESSAGES.get(event, LCD_MESSAGES["denied"])
+            first = lane.upper() if lane else "ENTRY / EXIT"
+            if plate:
+                first = f"{first} {plate}"
+            if event == "authorized":
+                spot = self.spot_names.get(spot_id)
+                if lane == "exit":
+                    second = "Have a nice day!"
+                elif spot in SPOT_NUMBERS:
+                    second = f"Welcome! Park {spot}"
+                else:
+                    second = "Entry authorized"
+            else:
+                second = LCD_MESSAGES.get(event, LCD_MESSAGES["denied"])
         def acknowledge():
             self.message_in_flight = False
             if event != "waiting":
