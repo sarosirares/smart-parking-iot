@@ -16,13 +16,14 @@ from . import auth, database
 
 QUOTE_MAX_AGE = 120
 LOOKUPS_PER_MINUTE = 30
-SESSION_WITH_PAYMENT = """
+LATEST_PAYMENT_ORDER = "ORDER BY paid_at DESC, id DESC LIMIT 1"
+SESSION_WITH_PAYMENT = f"""
     SELECT s.id, s.user_id, s.license_plate, s.entry_time, s.exit_time, s.status, spot.spot_number,
            payment.id AS payment_id, payment.paid_at, payment.valid_until
     FROM parking_sessions AS s
     JOIN parking_spots AS spot ON spot.id = s.spot_id
     LEFT JOIN payments AS payment ON payment.id = (
-        SELECT id FROM payments WHERE session_id = s.id ORDER BY paid_at DESC, id DESC LIMIT 1
+        SELECT id FROM payments WHERE session_id = s.id {LATEST_PAYMENT_ORDER}
     )
 """
 
@@ -46,6 +47,17 @@ def calculate_charge(elapsed_seconds, tariff_bani_per_hour):
     return (started_minutes * tariff_bani_per_hour + 59) // 60
 
 
+def latest_payment(connection, session_id):
+    return connection.execute(
+        f"SELECT id, paid_at, valid_until FROM payments WHERE session_id = ? {LATEST_PAYMENT_ORDER}",
+        (session_id,),
+    ).fetchone()
+
+
+def payment_is_valid(row, now):
+    return row is not None and row["paid_at"] is not None and row["paid_at"] <= now < row["valid_until"]
+
+
 def payment_state(row, now, tariff_bani_per_hour):
     """Derive payment validity without releasing the parking allocation."""
     paid_at = row["paid_at"]
@@ -53,7 +65,7 @@ def payment_state(row, now, tariff_bani_per_hour):
         return "completed", 0
     if paid_at is None:
         return "unpaid", calculate_charge(now - row["entry_time"], tariff_bani_per_hour)
-    if now < row["valid_until"]:
+    if payment_is_valid(row, now):
         return "paid_valid", 0
     return "additional_due", calculate_charge(now - paid_at, tariff_bani_per_hour)
 

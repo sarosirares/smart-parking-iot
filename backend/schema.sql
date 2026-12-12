@@ -392,6 +392,28 @@ BEGIN
     SELECT RAISE(ABORT, 'Invalid entry authorization update');
 END;
 
+CREATE UNIQUE INDEX IF NOT EXISTS payments_exit_identity ON payments(id, session_id);
+
+CREATE TABLE IF NOT EXISTS exit_authorizations (
+    id TEXT NOT NULL PRIMARY KEY,
+    session_id INTEGER NOT NULL REFERENCES parking_sessions(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    payment_id INTEGER NOT NULL,
+    issued_at INTEGER NOT NULL CHECK (typeof(issued_at) = 'integer'),
+    expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at > issued_at),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'expired', 'confirmed')),
+    confirmed_at INTEGER,
+    CHECK (
+        (status IN ('pending', 'expired') AND confirmed_at IS NULL)
+        OR (status = 'confirmed' AND typeof(confirmed_at) = 'integer'
+            AND issued_at <= confirmed_at AND confirmed_at < expires_at)
+    ),
+    FOREIGN KEY (payment_id, session_id) REFERENCES payments(id, session_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_pending_exit_per_session
+    ON exit_authorizations(session_id) WHERE status = 'pending';
+
 INSERT INTO parking_spots (spot_number)
 VALUES ('P1'), ('P2'), ('P3'), ('P4')
 ON CONFLICT (spot_number) DO NOTHING;

@@ -1,4 +1,4 @@
-"""Internal entry authorization and confirmed parking session operations."""
+"""Internal entry and exit authorization and confirmation operations."""
 
 import os
 import re
@@ -6,11 +6,15 @@ import secrets
 import time
 from dataclasses import dataclass
 
-from . import database
+from . import database, payments
 
 
 class EntryConflict(ValueError):
     """Entry cannot be authorized or confirmed with the current allocation."""
+
+
+class ExitConflict(ValueError):
+    """Exit cannot be authorized or confirmed for the current session."""
 
 
 @dataclass(frozen=True)
@@ -21,10 +25,11 @@ class EntryAssignment:
     reservation_expires_at: int | None = None
 
 
-def _entry_timeout():
-    value = os.environ.get("SMART_PARKING_ENTRY_TIMEOUT_SECONDS", "15").strip()
+def _authorization_timeout(direction):
+    setting = f"SMART_PARKING_{direction}_TIMEOUT_SECONDS"
+    value = os.environ.get(setting, "15").strip()
     if not re.fullmatch(r"[0-9]{1,10}", value) or not 1 <= int(value) <= 2**31 - 1:
-        raise ValueError("SMART_PARKING_ENTRY_TIMEOUT_SECONDS must be an integer from 1 to 2147483647.")
+        raise ValueError(f"{setting} must be an integer from 1 to 2147483647.")
     return int(value)
 
 
@@ -125,7 +130,7 @@ def _entry_assignment(connection, plate, now):
 def authorize_entry(connection, raw_plate):
     """Claim a spot briefly, without starting a session."""
     plate = database.normalize_license_plate(raw_plate)
-    timeout = _entry_timeout()
+    timeout = _authorization_timeout("ENTRY")
     with database.write_transaction(connection):
         now = int(time.time())
         existing = _find_live_authorization(connection, plate, now)
@@ -207,3 +212,70 @@ def _confirm(connection, hold, now):
     ).lastrowid
     connection.execute("UPDATE entry_authorizations SET session_id = ? WHERE id = ?", (session_id, hold["id"]))
     return session_id
+
+
+def authorize_exit(connection, raw_plate):
+    """Issue a paid session a short exit permit without releasing its spot."""
+    timeout = _authorization_timeout("EXIT")
+    with database.write_transaction(connection):
+        now = int(time.time())
+        session = find_unfinished_session(connection, raw_plate)
+        if session is None:
+            raise ExitConflict("No unfinished parking session for this plate.")
+
+        pending = connection.execute(
+            "SELECT * FROM exit_authorizations WHERE session_id = ? AND status = 'pending'",
+            (session["id"],),
+        ).fetchone()
+        # A permit already issued while payment was valid remains usable for
+        # its full lifetime. A retry never changes the original deadline.
+        if pending is not None and pending["issued_at"] <= now < pending["expires_at"]:
+            return pending
+
+        payment = payments.latest_payment(connection, session["id"])
+        if session["status"] != "paid" or not payments.payment_is_valid(payment, now):
+            raise ExitConflict("The latest payment must be valid to authorize exit.")
+
+        if pending is not None:
+            if now < pending["issued_at"]:
+                raise ExitConflict("The pending exit authorization is not yet valid.")
+            connection.execute(
+                "UPDATE exit_authorizations SET status = 'expired' WHERE id = ?", (pending["id"],)
+            )
+        return connection.execute(
+            """
+            INSERT INTO exit_authorizations (id, session_id, payment_id, issued_at, expires_at)
+            VALUES (?, ?, ?, ?, ?) RETURNING *
+            """,
+            (secrets.token_urlsafe(24), session["id"], payment["id"], now, now + timeout),
+        ).fetchone()
+
+
+def confirm_exit(connection, authorization_id):
+    """Record trusted departure and return the session ID and exit timestamp."""
+    with database.write_transaction(connection):
+        now = int(time.time())
+        permit = connection.execute(
+            "SELECT * FROM exit_authorizations WHERE id = ?", (authorization_id,)
+        ).fetchone()
+        if permit is None:
+            raise ExitConflict("No matching exit authorization.")
+        if permit["status"] == "confirmed":
+            return {"session_id": permit["session_id"], "exit_time": permit["confirmed_at"]}
+        if permit["status"] != "pending" or not permit["issued_at"] <= now < permit["expires_at"]:
+            raise ExitConflict("Exit authorization expired or is invalid. Reconcile this exit manually.")
+
+        updated = connection.execute(
+            """
+            UPDATE parking_sessions SET status = 'completed', exit_time = ?
+            WHERE id = ? AND status = 'paid' AND exit_time IS NULL AND entry_time <= ?
+            """,
+            (now, permit["session_id"], now),
+        )
+        if updated.rowcount != 1:
+            raise ExitConflict("The parking session is no longer eligible for exit confirmation.")
+        connection.execute(
+            "UPDATE exit_authorizations SET status = 'confirmed', confirmed_at = ? WHERE id = ?",
+            (now, authorization_id),
+        )
+        return {"session_id": permit["session_id"], "exit_time": now}
