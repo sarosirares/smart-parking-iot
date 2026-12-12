@@ -86,6 +86,18 @@ class SpotSerialMonitor:
         if self._await(lambda line: line == expected, True) is None:
             raise OSError("Barrier command was interrupted")
 
+    def set_spot_indicator(self, spot_id, state):
+        command = f"SPOT {spot_id} {state}"
+        self._set_indicator(command, f"OK {command}")
+
+    def set_available_count(self, available, total):
+        self._set_indicator(f"LCD Smart Parking|{available} / {total} available", "OK LCD")
+
+    def _set_indicator(self, command, expected_reply):
+        self._send(command)
+        if self._await(lambda line: line == expected_reply, True) is None:
+            raise OSError("Indicator command was interrupted")
+
     def run(self):
         self._synchronize(accept_events=False)
         next_sync = time.monotonic() + self.snapshot_interval

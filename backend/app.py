@@ -89,51 +89,11 @@ def create_app(database_path=database.DEFAULT_DATABASE_PATH):
 
     @app.get("/api/parking/spots")
     def parking_spots():
-        now = int(time.time())
         try:
-            rows = get_db().execute(
-                """
-                SELECT p.id, p.spot_number, p.is_occupied, p.updated_at,
-                       EXISTS (
-                           SELECT 1 FROM reservations AS r
-                           WHERE r.spot_id = p.id AND r.status = 'active' AND r.expires_at > ?1
-                       ) OR EXISTS (
-                           SELECT 1 FROM parking_sessions AS s
-                           WHERE s.spot_id = p.id AND s.status IN ('active', 'paid')
-                       ) OR EXISTS (
-                           SELECT 1 FROM entry_authorizations AS a
-                           WHERE a.spot_id = p.id AND a.closed_at IS NULL AND a.expires_at > ?1
-                       ) AS is_allocated
-                FROM parking_spots AS p
-                ORDER BY p.spot_number
-                """,
-                (now,),
-            ).fetchall()
+            spots = database.parking_spot_statuses(get_db(), int(time.time()))
         except sqlite3.Error:
             app.logger.error("Could not read parking spots")
             return jsonify(error="database_unavailable"), 503
-        cutoff = database.sensor_cutoff(now)
-        return jsonify(spots=[_serialize_spot(row, cutoff) for row in rows])
+        return jsonify(spots=spots)
 
     return app
-
-
-def _serialize_spot(row, cutoff):
-    reading = database.current_sensor_reading(row, cutoff)
-    if reading == 1:
-        status = "occupied"
-    elif row["is_allocated"]:
-        status = "reserved"
-    elif reading is None:
-        status = "unknown"
-    else:
-        status = "available"
-
-    return {
-        "id": row["id"],
-        "spot_number": row["spot_number"],
-        "is_occupied": None if reading is None else bool(reading),
-        "updated_at": row["updated_at"] if reading is not None else None,
-        "status": status,
-        "is_available": status == "available",
-    }

@@ -19,6 +19,35 @@ from .arduino_bridge import SPOT_NUMBERS, SpotSerialMonitor
 
 LOG = logging.getLogger(__name__)
 UNKNOWN_SPOTS = dict.fromkeys(SPOT_NUMBERS)
+LED_STATES = {"available": "FREE", "reserved": "ASSIGNED", "occupied": "TAKEN", "unknown": "OFF"}
+
+
+class IndicatorSync:
+    """Reconcile the desired outputs against acknowledgments for this connection."""
+
+    def __init__(self, monitor, read_statuses):
+        self.monitor = monitor
+        self.read_statuses = read_statuses
+        self.next_read = 0
+        self.desired = ()
+        self.applied = {}
+        self.displayed_count = None
+
+    def cycle(self):
+        now = time.monotonic()
+        if now >= self.next_read:
+            spots = {spot["spot_number"]: spot["status"] for spot in self.read_statuses()}
+            self.desired = tuple(spots.get(number, "unknown") for number in SPOT_NUMBERS)
+            self.next_read = now + 1
+        for spot_id, status in enumerate(self.desired):
+            if self.applied.get(spot_id) != status:
+                self.monitor.set_spot_indicator(spot_id, LED_STATES[status])
+                self.applied[spot_id] = status
+                return  # Poll serial and service barrier work before the next write.
+        count = self.desired.count("available")
+        if self.displayed_count != count:
+            self.monitor.set_available_count(count, len(self.desired))
+            self.displayed_count = count
 
 
 def publish_readings(connection, readings):
@@ -34,7 +63,7 @@ def publish_readings(connection, readings):
 
 
 def run_worker(open_port, publish, stop, *, boot_delay, snapshot_interval, reply_timeout,
-               retry_interval, retry_max, bench=None):
+               retry_interval, retry_max, bench=None, read_statuses=None):
     delay = retry_interval
 
     def publish_live(readings):
@@ -57,6 +86,16 @@ def run_worker(open_port, publish, stop, *, boot_delay, snapshot_interval, reply
                 )
                 if bench is not None:
                     bench.attach(monitor)
+                if read_statuses is not None:
+                    indicators = IndicatorSync(monitor, read_statuses)
+
+                    def cycle():
+                        if bench is not None:
+                            bench.cycle()
+                        if not stop.is_set():
+                            indicators.cycle()
+
+                    monitor.on_cycle = cycle
                 monitor.run()
         except (OSError, sqlite3.Error) as error:
             reason = str(error)
@@ -184,6 +223,7 @@ def main():
                 open_port, lambda readings: publish_readings(connection, readings), stop,
                 boot_delay=args.boot_delay, snapshot_interval=args.snapshot_interval, reply_timeout=args.reply_timeout,
                 retry_interval=args.retry_interval, retry_max=args.retry_max, bench=bench,
+                read_statuses=lambda: database.parking_spot_statuses(connection, int(time.time())),
             )
         except KeyboardInterrupt:
             pass

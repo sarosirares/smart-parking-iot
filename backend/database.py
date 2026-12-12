@@ -152,6 +152,51 @@ def current_sensor_reading(row, cutoff):
     return row["is_occupied"]
 
 
+def parking_spot_statuses(connection, now):
+    """Return the effective parking states shared by the map and hardware."""
+    rows = connection.execute(
+        """
+        SELECT p.id, p.spot_number, p.is_occupied, p.updated_at,
+               EXISTS (
+                   SELECT 1 FROM reservations AS r
+                   WHERE r.spot_id = p.id AND r.status = 'active' AND r.expires_at > ?1
+               ) OR EXISTS (
+                   SELECT 1 FROM parking_sessions AS s
+                   WHERE s.spot_id = p.id AND s.status IN ('active', 'paid')
+               ) OR EXISTS (
+                   SELECT 1 FROM entry_authorizations AS a
+                   WHERE a.spot_id = p.id AND a.closed_at IS NULL AND a.expires_at > ?1
+               ) AS is_allocated
+        FROM parking_spots AS p
+        ORDER BY p.spot_number
+        """,
+        (now,),
+    ).fetchall()
+    cutoff = sensor_cutoff(now)
+    return [_serialize_spot(row, cutoff) for row in rows]
+
+
+def _serialize_spot(row, cutoff):
+    reading = current_sensor_reading(row, cutoff)
+    if reading == 1:
+        status = "occupied"
+    elif row["is_allocated"]:
+        status = "reserved"
+    elif reading is None:
+        status = "unknown"
+    else:
+        status = "available"
+
+    return {
+        "id": row["id"],
+        "spot_number": row["spot_number"],
+        "is_occupied": None if reading is None else bool(reading),
+        "updated_at": row["updated_at"] if reading is not None else None,
+        "status": status,
+        "is_available": status == "available",
+    }
+
+
 def list_vehicles(connection, user_id, *, include_archived=False):
     """List the account's selectable vehicles, optionally including archived ones."""
     return connection.execute(

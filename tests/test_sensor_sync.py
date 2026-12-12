@@ -9,7 +9,7 @@ from unittest.mock import patch
 from backend import database, parking_sessions
 from backend.app import create_app
 from hardware.arduino_bridge import SpotSerialMonitor
-from hardware.sync_sensors import UNKNOWN_SPOTS, publish_readings, run_worker
+from hardware.sync_sensors import IndicatorSync, UNKNOWN_SPOTS, publish_readings, run_worker
 
 
 NOW = 1_800_000_000
@@ -47,6 +47,54 @@ def snapshot(command, readings="1 0 ? 0"):
 
 
 class SerialMonitorTests(unittest.TestCase):
+    def test_indicators_send_only_changes_and_resend_after_reconnect(self):
+        readings = dict(zip(("P1", "P2", "P3", "P4"), ("available", "reserved", "occupied", "unknown")))
+        updates = []
+
+        def respond(command):
+            if command.startswith("LCD "):
+                return [b"OK LCD\n"]
+            return [b"EVT SPOT 0 1\n", f"OK {command}\n".encode()]
+
+        def new_connection():
+            port = FakeSerial(respond)
+            monitor = SpotSerialMonitor(port, updates.append, Event(), snapshot_interval=2, reply_timeout=1)
+            return port, IndicatorSync(
+                monitor, lambda: [{"spot_number": key, "status": value} for key, value in readings.items()]
+            )
+
+        port, indicators = new_connection()
+        with patch("hardware.sync_sensors.time.monotonic", return_value=100) as clock:
+            for _ in range(7):
+                indicators.cycle()
+            self.assertEqual(port.commands, [
+                "SPOT 0 FREE", "SPOT 1 ASSIGNED", "SPOT 2 TAKEN", "SPOT 3 OFF",
+                "LCD Smart Parking|1 / 4 available",
+            ])
+            self.assertEqual(updates, [{"P1": True}] * 4)
+            readings["P1"] = "reserved"
+            clock.return_value += 1
+            for _ in range(3):
+                indicators.cycle()
+            self.assertEqual(port.commands[5:], ["SPOT 0 ASSIGNED", "LCD Smart Parking|0 / 4 available"])
+            reconnect, indicators = new_connection()
+            for _ in range(5):
+                indicators.cycle()
+            self.assertEqual(reconnect.commands, [
+                "SPOT 0 ASSIGNED", "SPOT 1 ASSIGNED", "SPOT 2 TAKEN", "SPOT 3 OFF",
+                "LCD Smart Parking|0 / 4 available",
+            ])
+
+    def test_indicator_requires_matching_acknowledgment_before_caching(self):
+        port = FakeSerial(lambda _: [b"OK SPOT 1 OFF\n"])
+        monitor = SpotSerialMonitor(port, lambda _: None, Event(), snapshot_interval=2, reply_timeout=0.01)
+        indicators = IndicatorSync(monitor, lambda: [])
+        with self.assertRaisesRegex(OSError, "Timed out"):
+            indicators.cycle()
+        self.assertEqual(indicators.applied, {})
+        self.assertIsNone(indicators.displayed_count)
+        self.assertEqual(port.commands, ["SPOT 0 OFF"])
+
     def test_bench_lane_snapshots_route_events_without_blocking_bay_updates(self):
         updates, lane_updates, lane_events, cycles = [], [], [], []
         stop = Event()
@@ -206,6 +254,16 @@ class SensorDatabaseTests(unittest.TestCase):
         response = self.client.get("/api/parking/spots")
         self.assertEqual(response.status_code, 200)
         return response.get_json()["spots"]
+
+    def test_indicator_source_matches_web_and_releases_expired_reservations(self):
+        publish_readings(self.db, {"P1": False, "P2": True, "P4": False})
+        database.create_reservation(self.db, 1, 1, 1, 4)
+        for now, expected in ((NOW, ["reserved", "occupied", "unknown", "available"]),
+                              (NOW + 4, ["available", "occupied", "unknown", "available"])):
+            self.clock.return_value = now
+            shared = database.parking_spot_statuses(self.db, now)
+            self.assertEqual(shared, self.spots())
+            self.assertEqual([spot["status"] for spot in shared], expected)
 
     def test_snapshot_updates_only_sensors_and_invalidating_keeps_allocation(self):
         publish_readings(self.db, {"P1": False, "P2": True, "P3": None, "P4": False})
