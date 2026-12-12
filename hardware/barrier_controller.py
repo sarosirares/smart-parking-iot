@@ -32,6 +32,7 @@ class LaneState:
     clear_since: float | None = None
     permit: sqlite3.Row | None = None
     fault_reason: str | None = None
+    recover_when_clear: bool = False
 
 
 class LaneCommandBlocked(ValueError):
@@ -54,7 +55,7 @@ class BarrierController:
             return
         state.detected = detected
         state.clear_since = None
-        if state.phase in ("open", "confirmed") and detected is False:
+        if detected is False and (state.phase in ("open", "confirmed") or state.recover_when_clear):
             state.clear_since = time.monotonic()
         if state.phase == "idle" and detected:
             state.phase = "waiting"
@@ -62,19 +63,18 @@ class BarrierController:
         elif state.phase == "waiting" and detected is False:
             state.phase = "idle"
 
-    def fault_lane(self, lane, reason):
+    def fault_lane(self, lane, reason, *, recover_when_clear=False):
         state = self.lanes[lane]
         state.phase = "fault"
         state.fault_reason = reason
         state.clear_since = None
+        state.recover_when_clear = recover_when_clear
 
     def link_lost(self, reason="Serial link lost"):
         """Inhibit commands after reset or communication loss."""
-        for state in self.lanes.values():
-            state.phase = "fault"
-            state.fault_reason = reason
+        for lane, state in self.lanes.items():
+            self.fault_lane(lane, reason)
             state.detected = None
-            state.clear_since = None
 
     def submit_plate(self, lane, plate):
         state = self.lanes[lane]
@@ -219,7 +219,10 @@ class BarrierBench:
             state = self.controller.lanes[lane]
             if state.phase != "fault":
                 reason = f"{lane} lane reading became unknown"
-                self.controller.fault_lane(lane, reason)
+                recoverable = state.phase in ("idle", "waiting") and (
+                    state.permit is None or time.time() >= state.permit["expires_at"]
+                )
+                self.controller.fault_lane(lane, reason, recover_when_clear=recoverable)
                 print(f"Lane inhibited: {reason}", flush=True)
         self.controller.on_lane(lane, detected)
 
@@ -242,6 +245,8 @@ class BarrierBench:
                 raise ValueError("Serial interlock is disarmed. Use global rearm first.")
             if self.controller.lanes[lane].phase != "fault":
                 raise ValueError(f"{lane} lane is not faulted")
+            if self.controller.lanes[lane].recover_when_clear:
+                raise ValueError(f"{lane} lane will recover after three seconds continuously clear")
         elif self.armed:
             raise ValueError("Already armed. Use rearm entry or rearm exit for a faulted lane.")
         states = self.controller.lanes.values() if lane is None else (self.controller.lanes[lane],)
@@ -254,6 +259,7 @@ class BarrierBench:
         for state in states:
             state.phase = "idle"
             state.permit = state.fault_reason = state.clear_since = None
+            state.recover_when_clear = False
         self.armed = True
         print(f"{lane or 'Both lanes'} armed for fresh lane detections.", flush=True)
 
@@ -287,10 +293,31 @@ class BarrierBench:
                 self.controller.tick()
             if self.armed and self.auto_confirm:
                 self._confirm_clear_lanes()
+            if self.armed:
+                self._recover_clear_lanes()
             if self.recognizer is not None:
                 self._recognize()
         except ValueError as error:
             print(error, flush=True)
+
+    def _recover_clear_lanes(self):
+        def ready(state):
+            return (state.phase == "fault" and state.recover_when_clear and state.detected is False
+                    and state.clear_since is not None and time.monotonic() - state.clear_since >= 3)
+
+        candidates = [lane for lane, state in self.controller.lanes.items() if ready(state)]
+        if not candidates or self.monitor.stop.is_set():
+            return
+        self.monitor.refresh_lanes()
+        if not self.armed or not self._fresh() or self.monitor.stop.is_set():
+            return
+        for lane in candidates:
+            state = self.controller.lanes[lane]
+            if ready(state):
+                state.phase = "idle"
+                state.permit = state.fault_reason = state.clear_since = None
+                state.recover_when_clear = False
+                print(f"{lane}: recovered after sustained clearance; waiting for fresh detection.", flush=True)
 
     def _confirm_clear_lanes(self):
         for lane, state in self.controller.lanes.items():

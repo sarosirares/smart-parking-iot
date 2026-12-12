@@ -269,12 +269,12 @@ class BarrierTests(unittest.TestCase):
         self.assertEqual(bench.controller.lanes["entry"].phase, "fault")
         self.assertEqual(bench.controller.lanes["exit"].phase, "confirmed")
         self.assertEqual(bench.controller.lanes["exit"].permit["expires_at"], deadline)
-        with self.assertRaisesRegex(ValueError, "entry lane clear"):
+        with self.assertRaisesRegex(ValueError, "recover after three seconds"):
             bench._operate(["rearm", "entry"])
         bench.cycle()
         self.assertEqual(self.commands, [(1, "OPEN", 90), (1, "CLOSE", 0)])
 
-    def test_unknown_exit_and_lane_rearm_preserve_pending_entry(self):
+    def test_unknown_exit_and_automatic_recovery_preserve_pending_entry(self):
         bench, _, readings = self.open_auto_attempt("entry")
         permit = bench.controller.lanes["entry"].permit
         readings["exit"] = None
@@ -283,16 +283,65 @@ class BarrierTests(unittest.TestCase):
             bench._operate(["passed", "exit"])
         readings["exit"] = False
         bench.on_lane("exit", False)
-        bench._operate(["rearm", "exit"])
+        self.clock.return_value += 3
+        bench.cycle()
         self.assertIs(bench.controller.lanes["entry"].permit, permit)
         self.assertEqual(bench.controller.lanes["exit"].phase, "idle")
         # A later unknown exit snapshot still permits the other lane to close.
         readings["exit"] = None
-        self.clock.return_value += 3
         bench.cycle()
         bench.cycle()
         self.assertEqual(bench.controller.lanes["exit"].phase, "fault")
         self.assertEqual(self.commands, [(0, "OPEN", 90), (0, "CLOSE", 0)])
+
+    def test_recovery_restarts_clear_delay_and_requires_fresh_recognition_detection(self):
+        bench, monitor, recognizer, requests, commands = self.recognition_bench()
+        bench.on_lane("entry", True)
+        attempt = requests[-1]
+        bench.on_lane("entry", None)
+        self.assertTrue(attempt.cancelled.is_set())
+        bench.on_lane("entry", False)
+        self.clock.return_value += 2
+        bench.on_lane("entry", True)
+        self.assertIsNone(bench.controller.lanes["entry"].clear_since)
+        bench.on_lane("entry", False)
+        self.clock.return_value += 2.9
+        bench.cycle()
+        self.assertEqual(bench.controller.lanes["entry"].phase, "fault")
+        self.clock.return_value = 105
+        monitor.readings = {"entry": None, "exit": False}
+        bench.cycle()
+        self.assertEqual(bench.controller.lanes["entry"].phase, "fault")
+        self.assertIsNone(bench.controller.lanes["entry"].clear_since)
+        monitor.readings = {"entry": False, "exit": False}
+        bench.on_snapshot(monitor.readings)
+        self.clock.return_value = 108
+        recognizer.results.put((attempt, "CJ12ABC"))
+        bench.cycle()
+        self.assertEqual(bench.controller.lanes["entry"].phase, "idle")
+        self.assertEqual(requests, [attempt])
+        self.assertEqual(commands, [])
+        bench.on_lane("entry", True)
+        self.assertEqual(len(requests), 2)
+
+    def test_barrier_fault_remains_manual_after_clear_delay(self):
+        bench, monitor, readings = self.open_auto_attempt("entry")
+        bench.on_lane("entry", None)
+        bench.on_lane("entry", False)
+        self.clock.return_value += 3
+        bench.cycle()
+        self.assertEqual(bench.controller.lanes["entry"].phase, "fault")
+        self.assertEqual(self.commands, [(0, "OPEN", 90)])
+        bench._operate(["rearm", "entry"])
+        self.assertEqual(bench.controller.lanes["entry"].phase, "idle")
+        bench.on_lane("exit", None)
+        bench.on_lane("exit", False)
+        bench.link_lost("Disconnected")
+        monitor.refresh_lanes()
+        self.clock.return_value += 3
+        bench.cycle()
+        self.assertFalse(bench.armed)
+        self.assertTrue(all(state.phase == "fault" for state in bench.controller.lanes.values()))
 
     def recognition_bench(self):
         requests, commands = [], []
