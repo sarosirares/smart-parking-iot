@@ -47,6 +47,35 @@ def snapshot(command, readings="1 0 ? 0"):
 
 
 class SerialMonitorTests(unittest.TestCase):
+    def test_bench_lane_snapshots_route_events_without_blocking_bay_updates(self):
+        updates, lane_updates, lane_events, cycles = [], [], [], []
+        stop = Event()
+
+        def respond(command):
+            if command == "PING":
+                return [b"PONG\n"]
+            if command.startswith("STATE "):
+                return [snapshot(command)]
+            tag = command.split()[1]
+            return [b"OK LANES 00000000 0 0\n", f"OK LANES {tag} 1 ?\n".encode(),
+                    b"EVT SPOT 0 0\n", b"EVT EXIT 1\n"]
+
+        def cycle():
+            cycles.append(True)
+            if len(cycles) == 2:
+                stop.set()
+
+        port = FakeSerial(respond)
+        monitor = SpotSerialMonitor(
+            port, updates.append, stop, snapshot_interval=2, reply_timeout=1,
+            on_lane=lambda *args: lane_events.append(args), on_lane_snapshot=lane_updates.append, on_cycle=cycle,
+        )
+        monitor.run()
+        self.assertEqual(lane_updates, [{"entry": True, "exit": None}])
+        self.assertEqual(lane_events, [("exit", True)])
+        self.assertEqual(updates[-1], {"P1": False})
+        self.assertRegex(port.commands[-1], r"^LANES [0-9a-f]{8}$")
+
     def test_initial_snapshot_decodes_all_bays_and_ignores_startup_events(self):
         def respond(command):
             if command == "PING":

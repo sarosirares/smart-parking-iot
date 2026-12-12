@@ -34,6 +34,9 @@ const unsigned long DEBOUNCE_MS = 150;
 
 bool lastRawBeam = false;
 bool beamBroken = false;
+bool beamKnown = false;
+bool exitKnown = false;
+bool exitCandidate = false;
 unsigned long lastDebounceTime = 0;
 
 // --- Ultrasonic Configuration (Exit + 4 Spots) ---
@@ -107,7 +110,8 @@ void checkBreakBeam() {
     lastRawBeam = raw;
   }
 
-  if ((millis() - lastDebounceTime) >= DEBOUNCE_MS && raw != beamBroken) {
+  if ((millis() - lastDebounceTime) >= DEBOUNCE_MS && (!beamKnown || raw != beamBroken)) {
+    beamKnown = true;
     beamBroken = raw;
     Serial.print("EVT BEAM ");
     Serial.println(beamBroken ? 1 : 0);
@@ -183,13 +187,27 @@ void checkUltrasonics() {
     return;
   }
 
-  bool detected = s.occupied
+  // Provisional: a missing echo provides no evidence the exit lane is clear.
+  if (dist == NO_ECHO_CM || dist == 0) {
+    s.streak = 0;
+    if (exitKnown) {
+      exitKnown = false;
+      Serial.println("EVT EXIT ?");
+    }
+    return;
+  }
+  bool detected = exitKnown && s.occupied
                     ? (dist <= (s.thresholdCm + HYSTERESIS_CM))
                     : (dist <= s.thresholdCm);
 
-  if (detected != s.occupied) {
+  if (!exitKnown || detected != s.occupied) {
+    if (s.streak == 0 || exitCandidate != detected) {
+      exitCandidate = detected;
+      s.streak = 0;
+    }
     s.streak++;
     if (s.streak >= CONFIRM_READS) {
+      exitKnown = true;
       s.occupied = detected;
       s.streak = 0;
 
@@ -242,20 +260,28 @@ void handleCommand(char* line) {
     return;
   }
 
-  if (strcmp(cmd, "STATE") == 0) {
+  const bool laneSnapshot = strcmp(cmd, "LANES") == 0;
+  if (laneSnapshot || strcmp(cmd, "STATE") == 0) {
     const char* requestId = strtok(nullptr, " \t");
     if (!requestId || strlen(requestId) != 8 || strtok(nullptr, " \t")) {
-      Serial.println("ERR STATE_ARGS");
+      Serial.println(laneSnapshot ? "ERR LANES_ARGS" : "ERR STATE_ARGS");
       return;
     }
     for (uint8_t i = 0; i < 8; i++) {
       if (!isxdigit((unsigned char)requestId[i])) {
-        Serial.println("ERR STATE_ARGS");
+        Serial.println(laneSnapshot ? "ERR LANES_ARGS" : "ERR STATE_ARGS");
         return;
       }
     }
-    Serial.print("OK STATE ");
+    Serial.print(laneSnapshot ? "OK LANES " : "OK STATE ");
     Serial.print(requestId);
+    if (laneSnapshot) {
+      Serial.print(" ");
+      Serial.print(beamKnown ? (beamBroken ? '1' : '0') : '?');
+      Serial.print(" ");
+      Serial.println(exitKnown ? (usSensors[0].occupied ? '1' : '0') : '?');
+      return;
+    }
     for (uint8_t spot = 0; spot < 4; spot++) {
       Serial.print(" ");
       Serial.print(spotKnown[spot] ? (usSensors[spot + 1].occupied ? '1' : '0') : '?');

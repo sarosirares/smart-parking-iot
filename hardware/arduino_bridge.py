@@ -62,7 +62,8 @@ SPOT_EVENT = re.compile(r"EVT SPOT ([0-3]) ([01?])")
 class SpotSerialMonitor:
     """Read spot events and snapshots over an already opened serial link."""
 
-    def __init__(self, port, publish, stop, *, snapshot_interval, reply_timeout, on_lane=None):
+    def __init__(self, port, publish, stop, *, snapshot_interval, reply_timeout, on_lane=None,
+                 on_lane_snapshot=None, on_cycle=None):
         self.port = port
         self.publish = publish
         self.stop = stop
@@ -71,6 +72,8 @@ class SpotSerialMonitor:
         self.buffer = bytearray()
         self.discard_frame = False
         self.on_lane = on_lane
+        self.on_lane_snapshot = on_lane_snapshot
+        self.on_cycle = on_cycle
 
     def poll_once(self):
         self._dispatch(self._read_line(), accept_events=True)
@@ -92,6 +95,8 @@ class SpotSerialMonitor:
                 next_sync = time.monotonic() + self.snapshot_interval
             else:
                 self.poll_once()
+            if self.on_cycle and not self.stop.is_set():
+                self.on_cycle()
 
     def _synchronize(self, *, accept_events):
         self._send("PING")
@@ -106,6 +111,21 @@ class SpotSerialMonitor:
         )
         if reply is not None:
             self.publish(dict(zip(SPOT_NUMBERS, (READINGS[token] for token in reply[len(prefix):].split()))))
+        if self.on_lane_snapshot and not self.stop.is_set():
+            self.refresh_lanes(accept_events=accept_events)
+
+    def refresh_lanes(self, *, accept_events=True):
+        request_id = secrets.token_hex(4)
+        self._send(f"LANES {request_id}")
+        prefix = f"OK LANES {request_id} "
+        reply = self._await(
+            lambda line: re.fullmatch(re.escape(prefix) + r"[01?] [01?]", line),
+            accept_events,
+        )
+        if reply is None:
+            raise OSError("Lane snapshot was interrupted")
+        entry, exit_lane = (READINGS[token] for token in reply[len(prefix):].split())
+        self.on_lane_snapshot({"entry": entry, "exit": exit_lane})
 
     def _send(self, command):
         data = (command + "\n").encode("ascii")
@@ -119,7 +139,7 @@ class SpotSerialMonitor:
             if matches(line):
                 return line
             if line == "ERR UNKNOWN_CMD":
-                raise OSError("Arduino did not recognize the sensor snapshot command")
+                raise OSError("Arduino did not recognize a snapshot command")
             self._dispatch(line, accept_events)
         if not self.stop.is_set():
             raise OSError("Timed out waiting for an Arduino reply")
@@ -133,10 +153,10 @@ class SpotSerialMonitor:
             spot_id, reading = event.groups()
             self.publish({SPOT_NUMBERS[int(spot_id)]: READINGS[reading]})
         if accept_events and self.on_lane:
-            lane_event = re.fullmatch(r"EVT (BEAM|EXIT) ([01])", line)
+            lane_event = re.fullmatch(r"EVT (BEAM|EXIT) ([01?])", line)
             if lane_event:
                 sensor, state = lane_event.groups()
-                self.on_lane("entry" if sensor == "BEAM" else "exit", state == "1")
+                self.on_lane("entry" if sensor == "BEAM" else "exit", READINGS[state])
 
     def _read_line(self):
         # A read timeout can split a line. Keep fragments, and discard an

@@ -1,12 +1,13 @@
 import tempfile
 import unittest
 from pathlib import Path
+from queue import Queue
 from threading import Event
 from unittest.mock import patch
 
 from backend import database, parking_sessions
 from hardware.arduino_bridge import SpotSerialMonitor
-from hardware.barrier_controller import BarrierController, SimulatedSerial
+from hardware.barrier_controller import BarrierBench, BarrierController, SimulatedSerial
 from hardware.sync_sensors import publish_readings
 
 
@@ -116,6 +117,56 @@ class BarrierTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "before the continuously clear delay can finish"):
                 self.controller.confirm_passage("entry")
             self.assertEqual(self.controller.lanes["entry"].phase, "open")
+
+    def test_bench_starts_disarmed_and_reconnect_requires_fresh_rearm(self):
+        bench = BarrierBench(self.db, Queue(), max_age=8)
+
+        class Monitor:
+            stop = Event()
+            readings = {"entry": True, "exit": False}
+
+            def refresh_lanes(self):
+                bench.on_snapshot(self.readings)
+
+            def command_barrier(self, *args):
+                commands.append(args)
+
+        commands = []
+        monitor = Monitor()
+        bench.attach(monitor)
+        monitor.refresh_lanes()
+        with self.assertRaisesRegex(ValueError, "both lanes clear"):
+            bench._operate(["rearm"])
+        self.assertEqual(bench.controller.lanes["entry"].phase, "fault")
+        monitor.readings = {"entry": False, "exit": False}
+        monitor.refresh_lanes()
+        bench._operate(["rearm"])
+        monitor.readings = {"entry": True, "exit": False}
+        monitor.on_lane("entry", True)
+        bench._operate(["plate", "entry", "CJ12ABC"])
+        self.assertEqual(commands, [(0, "OPEN", 90)])
+        bench.commands.put("passed entry")
+        bench.attach(monitor)
+        self.assertTrue(bench.commands.empty())
+        monitor.refresh_lanes()
+        bench.cycle()
+        self.assertFalse(bench.armed)
+        self.assertEqual(commands, [(0, "OPEN", 90)])
+        self.assertIsNone(parking_sessions.find_unfinished_session(self.db, "CJ12ABC"))
+
+    def test_bench_unknown_or_stale_lane_disarms_without_actuating(self):
+        for unknown in (True, False):
+            with self.subTest(unknown=unknown):
+                bench = BarrierBench(self.db, Queue(), max_age=8)
+                bench.on_snapshot({"entry": False, "exit": False})
+                bench.armed = True
+                if unknown:
+                    bench.on_lane("exit", None)
+                else:
+                    self.clock.return_value += 8
+                bench.cycle()
+                self.assertFalse(bench.armed)
+                self.assertIsNone(bench.snapshot_at)
 
 
 class BarrierRoutingTests(unittest.TestCase):

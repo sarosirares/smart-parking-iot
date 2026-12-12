@@ -9,7 +9,8 @@ import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
-from threading import Event
+from queue import Full, Queue
+from threading import Event, Thread
 
 from backend import database
 
@@ -33,7 +34,7 @@ def publish_readings(connection, readings):
 
 
 def run_worker(open_port, publish, stop, *, boot_delay, snapshot_interval, reply_timeout,
-               retry_interval, retry_max):
+               retry_interval, retry_max, bench=None):
     delay = retry_interval
 
     def publish_live(readings):
@@ -42,6 +43,7 @@ def run_worker(open_port, publish, stop, *, boot_delay, snapshot_interval, reply
         delay = retry_interval
 
     while not stop.is_set():
+        reason = "Serial worker stopped"
         try:
             publish(UNKNOWN_SPOTS)
             with open_port() as port:
@@ -53,10 +55,15 @@ def run_worker(open_port, publish, stop, *, boot_delay, snapshot_interval, reply
                 monitor = SpotSerialMonitor(
                     port, publish_live, stop, snapshot_interval=snapshot_interval, reply_timeout=reply_timeout,
                 )
+                if bench is not None:
+                    bench.attach(monitor)
                 monitor.run()
         except (OSError, sqlite3.Error) as error:
+            reason = str(error)
             LOG.warning("Sensor link unavailable: %s", error)
         finally:
+            if bench is not None:
+                bench.link_lost(reason)
             try:
                 publish(UNKNOWN_SPOTS)
             except sqlite3.Error:
@@ -76,6 +83,23 @@ def positive_seconds(raw):
     return value
 
 
+def read_bench_commands(commands, stop):
+    """Keep terminal reads off the serial and SQLite worker thread."""
+    while not stop.is_set():
+        try:
+            line = input("bench> ").strip()
+        except EOFError:
+            stop.set()
+            return
+        if line == "quit":
+            stop.set()
+            return
+        try:
+            commands.put_nowait(line)
+        except Full:
+            print("Bench command queue is full. Try again after the worker responds.", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -93,6 +117,12 @@ def main():
                         help="Seconds between heartbeat and snapshot cycles")
     parser.add_argument("--retry-interval", type=positive_seconds, default=1.0, help="Initial reconnect delay in seconds")
     parser.add_argument("--retry-max", type=positive_seconds, default=5.0, help="Maximum reconnect delay in seconds")
+    parser.add_argument("--barrier-bench", action="store_true",
+                        help="Enable terminal barrier tests with BOTH barrier arms disconnected")
+    parser.add_argument("--lane-max-age", type=positive_seconds, default=8.0,
+                        help="Barrier bench lane snapshot freshness limit in seconds")
+    parser.add_argument("--clear-delay", type=positive_seconds, default=3.0,
+                        help="Continuously clear delay before passage confirmation and closing")
     args = parser.parse_args()
     if not args.port:
         parser.error("Set --port or SMART_PARKING_SERIAL_PORT")
@@ -104,8 +134,11 @@ def main():
         cutoff = database.sensor_cutoff(0)
     except ValueError as error:
         parser.error(str(error))
-    if cutoff is None or -cutoff <= args.snapshot_interval + 2 * args.reply_timeout:
-        parser.error("Set SMART_PARKING_SENSOR_MAX_AGE_SECONDS above the snapshot interval plus two reply timeouts")
+    cycle_bound = args.snapshot_interval + (3 if args.barrier_bench else 2) * args.reply_timeout
+    if cutoff is None or -cutoff <= cycle_bound:
+        parser.error("Set SMART_PARKING_SENSOR_MAX_AGE_SECONDS above the heartbeat and snapshot cycle bound")
+    if args.barrier_bench and args.lane_max_age <= cycle_bound:
+        parser.error("Set --lane-max-age above the heartbeat and snapshot cycle bound")
     try:
         import serial
     except ImportError:
@@ -125,11 +158,21 @@ def main():
                 exclusive=True if os.name == "posix" else None,
             )
 
+        bench = None
+        if args.barrier_bench:
+            from .barrier_controller import BarrierBench
+
+            print("BARRIER BENCH: disconnect both barrier arms before operating. "
+                  "Commands: status, rearm, plate LANE PLATE, passed LANE, quit", flush=True)
+            commands = Queue(maxsize=16)
+            bench = BarrierBench(connection, commands, max_age=args.lane_max_age, clear_delay=args.clear_delay)
+            Thread(target=read_bench_commands, args=(commands, stop), daemon=True).start()
+
         try:
             run_worker(
                 open_port, lambda readings: publish_readings(connection, readings), stop,
                 boot_delay=args.boot_delay, snapshot_interval=args.snapshot_interval, reply_timeout=args.reply_timeout,
-                retry_interval=args.retry_interval, retry_max=args.retry_max,
+                retry_interval=args.retry_interval, retry_max=args.retry_max, bench=bench,
             )
         except KeyboardInterrupt:
             pass

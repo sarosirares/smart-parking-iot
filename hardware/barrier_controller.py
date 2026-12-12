@@ -7,6 +7,7 @@ from collections import deque
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from queue import Empty
 from tempfile import TemporaryDirectory
 from threading import Event
 
@@ -48,7 +49,7 @@ class BarrierController:
             return
         state.detected = detected
         state.clear_since = None
-        if state.phase in ("open", "confirmed") and not detected:
+        if state.phase in ("open", "confirmed") and detected is False:
             state.clear_since = time.monotonic()
         if state.phase == "idle" and detected:
             state.phase = "waiting"
@@ -83,6 +84,8 @@ class BarrierController:
         except OSError as error:
             self.link_lost(str(error))
             raise
+        if state.phase == "fault":
+            raise ValueError(state.fault_reason)
         state.phase = "open"
         self._expire(state)
         return state.permit["id"]
@@ -116,9 +119,10 @@ class BarrierController:
                 except OSError as error:
                     self.link_lost(str(error))
                     raise
-                state.phase = "idle" if state.detected is False else "fault"
-                if state.phase == "fault":
-                    state.fault_reason = "Lane detection returned during simulated closing"
+                if state.phase != "fault":
+                    state.phase = "idle" if state.detected is False else "fault"
+                    if state.phase == "fault":
+                        state.fault_reason = "Lane detection returned during closing"
                 state.permit = None
 
     def _expire(self, state):
@@ -153,6 +157,117 @@ class BarrierController:
             state.detected is False and state.clear_since is not None
             and time.monotonic() - state.clear_since >= self.clear_delay
         )
+
+
+class BarrierBench:
+    """Run operator commands, serial I/O and database work on the worker thread."""
+
+    def __init__(self, connection, commands, *, max_age, clear_delay=3.0, detection_timeout=15.0):
+        self.commands = commands
+        self.max_age = max_age
+        self.controller = BarrierController(
+            connection, self._command, clear_delay=clear_delay, detection_timeout=detection_timeout,
+        )
+        self.armed = False
+        self.snapshot_at = None
+        self.monitor = None
+
+    def attach(self, monitor):
+        self.link_lost("Awaiting lane snapshot and explicit operator re-arm")
+        self.monitor = monitor
+        monitor.on_lane = self.on_lane
+        monitor.on_lane_snapshot = self.on_snapshot
+        monitor.on_cycle = self.cycle
+
+    def link_lost(self, reason):
+        self.armed = False
+        self.snapshot_at = None
+        self.controller.link_lost(reason)
+        while True:
+            try:
+                self.commands.get_nowait()
+            except Empty:
+                break
+
+    def on_lane(self, lane, detected):
+        if detected is None and self.armed:
+            self.link_lost(f"{lane} lane reading became unknown")
+        self.controller.on_lane(lane, detected)
+
+    def on_snapshot(self, readings):
+        for lane, detected in readings.items():
+            self.on_lane(lane, detected)
+        self.snapshot_at = time.monotonic()
+
+    def _fresh(self):
+        return self.snapshot_at is not None and time.monotonic() - self.snapshot_at < self.max_age
+
+    def _rearm(self):
+        if self.armed:
+            raise ValueError("Already armed")
+        if not self._fresh() or any(state.detected is not False for state in self.controller.lanes.values()):
+            raise ValueError("Re-arm requires a fresh snapshot with both lanes clear")
+        self.monitor.refresh_lanes()
+        if any(state.detected is not False for state in self.controller.lanes.values()):
+            raise ValueError("Both lanes must be clear before re-arming")
+        for state in self.controller.lanes.values():
+            state.phase = "idle"
+            state.permit = state.fault_reason = state.clear_since = None
+        self.armed = True
+        print("Armed for fresh lane detections.", flush=True)
+
+    def _command(self, barrier_id, action, angle):
+        self.monitor.refresh_lanes()
+        lane = "entry" if barrier_id == 0 else "exit"
+        state = self.controller.lanes[lane]
+        allowed = state.detected is True if action == "OPEN" else self.controller._stably_clear(state)
+        if (not self.armed or not self._fresh() or not allowed or self.monitor.stop.is_set()
+                or (action == "OPEN" and time.time() >= state.permit["expires_at"])):
+            self.link_lost(f"{lane} {action} blocked by lane or permit state")
+            raise ValueError(f"{lane} {action} blocked; inspect both barriers before re-arming")
+        self.monitor.command_barrier(barrier_id, action, angle)
+
+    def cycle(self):
+        if self.armed and not self._fresh():
+            self.link_lost("Lane snapshot is stale")
+        try:
+            try:
+                line = self.commands.get_nowait()
+            except Empty:
+                line = ""
+            self._operate(shlex.split(line))
+            if self.armed:
+                self.controller.tick()
+        except ValueError as error:
+            print(error, flush=True)
+        finally:
+            if self.armed:
+                fault = next((state.fault_reason for state in self.controller.lanes.values()
+                              if state.phase == "fault"), None)
+                if fault:
+                    self.link_lost(fault)
+                    print(f"Disarmed: {fault}", flush=True)
+
+    def _operate(self, args):
+        if not args:
+            return
+        if args == ["status"]:
+            print("Armed" if self.armed else "Disarmed", flush=True)
+            for lane, state in self.controller.lanes.items():
+                print(f"{lane}: sensor={state.detected}; {self.controller.describe(lane)}", flush=True)
+            return
+        if args == ["rearm"]:
+            self._rearm()
+            return
+        if not self.armed:
+            raise ValueError("Disarmed. Inspect both barriers before explicit re-arm.")
+        if len(args) == 3 and args[0] == "plate" and args[1] in LANES:
+            print("Authorized:", self.controller.submit_plate(args[1], args[2]), flush=True)
+        elif len(args) == 2 and args[0] == "passed" and args[1] in LANES:
+            self.monitor.refresh_lanes()
+            print("Confirmed:", self.controller.confirm_passage(args[1]), flush=True)
+        else:
+            raise ValueError("Commands: status, rearm, plate LANE PLATE, passed LANE, quit")
 
 
 class SimulatedSerial:
