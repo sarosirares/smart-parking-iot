@@ -7,6 +7,7 @@ import os
 import signal
 import sqlite3
 import time
+from collections import deque
 from contextlib import closing
 from pathlib import Path
 from queue import Full, Queue
@@ -20,6 +21,17 @@ from .arduino_bridge import SPOT_NUMBERS, SpotSerialMonitor
 LOG = logging.getLogger(__name__)
 UNKNOWN_SPOTS = dict.fromkeys(SPOT_NUMBERS)
 LED_STATES = {"available": "FREE", "reserved": "ASSIGNED", "occupied": "TAKEN", "unknown": "OFF"}
+LCD_MESSAGES = {
+    "waiting": "Show plate",
+    "verifying": "Verifying plate",
+    "parking_full": "Parking full",
+    "payment_required": "Payment required",
+    "extra_fee": "Extra fee due",
+    "no_session": "No session",
+    "timeout": "Scan timed out",
+    "ambiguous": "One lane at time",
+    "denied": "Access denied",
+}
 
 
 class IndicatorSync:
@@ -32,20 +44,70 @@ class IndicatorSync:
         self.desired = ()
         self.applied = {}
         self.displayed_count = None
+        self.spot_names = {}
+        self.messages = deque(maxlen=8)
+        self.message_until = 0
+        self.waiting_lane = None
+        self.message_in_flight = False
+
+    def notify(self, event, lane, plate=None, spot_id=None):
+        if event == "cancelled":
+            waiting = ("waiting", lane, None, None)
+            if waiting in self.messages:
+                self.messages.remove(waiting)
+            if self.waiting_lane == lane:
+                self.waiting_lane = None
+            return
+        self.messages.append((event, lane, plate, spot_id))
+
+    def show_message(self, now):
+        if self.message_in_flight or now < self.message_until or not self.messages:
+            return False
+        event, lane, plate, spot_id = self.messages.popleft()
+        first = lane.upper() if lane else "ENTRY / EXIT"
+        if plate:
+            first = f"{first} {plate}"
+        if event == "authorized":
+            spot = self.spot_names.get(spot_id)
+            if lane == "exit":
+                second = "Have a nice day!"
+            elif spot in SPOT_NUMBERS:
+                second = f"Welcome! Park {spot}"
+            else:
+                second = "Entry authorized"
+        else:
+            second = LCD_MESSAGES.get(event, LCD_MESSAGES["denied"])
+        def acknowledge():
+            self.message_in_flight = False
+            if event not in ("waiting", "verifying"):
+                self.message_until = time.monotonic() + 5
+
+        self.monitor.send_lcd_message(first, second, acknowledge)
+        self.message_in_flight = True
+        self.displayed_count = None
+        self.waiting_lane = lane if event == "waiting" else None
+        return True
 
     def cycle(self):
+        if self.message_in_flight:
+            self.monitor.check_lcd_reply()
         now = time.monotonic()
         if now >= self.next_read:
-            spots = {spot["spot_number"]: spot["status"] for spot in self.read_statuses()}
+            statuses = self.read_statuses()
+            spots = {spot["spot_number"]: spot["status"] for spot in statuses}
+            self.spot_names = {spot.get("id"): spot["spot_number"] for spot in statuses}
             self.desired = tuple(spots.get(number, "unknown") for number in SPOT_NUMBERS)
             self.next_read = now + 1
+        if self.show_message(now):
+            return
         for spot_id, status in enumerate(self.desired):
             if self.applied.get(spot_id) != status:
                 self.monitor.set_spot_indicator(spot_id, LED_STATES[status])
                 self.applied[spot_id] = status
                 return  # Poll serial and service barrier work before the next write.
         count = self.desired.count("available")
-        if self.displayed_count != count:
+        if (not self.message_in_flight and now >= self.message_until and self.waiting_lane is None
+                and self.displayed_count != count):
             self.monitor.set_available_count(count, len(self.desired))
             self.displayed_count = count
 
@@ -88,6 +150,8 @@ def run_worker(open_port, publish, stop, *, boot_delay, snapshot_interval, reply
                     bench.attach(monitor)
                 if read_statuses is not None:
                     indicators = IndicatorSync(monitor, read_statuses)
+                    if bench is not None:
+                        bench.notify = indicators.notify
 
                     def cycle():
                         if bench is not None:
@@ -103,6 +167,7 @@ def run_worker(open_port, publish, stop, *, boot_delay, snapshot_interval, reply
         finally:
             if bench is not None:
                 bench.link_lost(reason)
+                bench.notify = lambda *args: None
             try:
                 publish(UNKNOWN_SPOTS)
             except sqlite3.Error:

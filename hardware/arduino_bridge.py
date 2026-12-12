@@ -74,6 +74,8 @@ class SpotSerialMonitor:
         self.on_lane = on_lane
         self.on_lane_snapshot = on_lane_snapshot
         self.on_cycle = on_cycle
+        self.lcd_ack = None
+        self.lcd_deadline = 0
 
     def poll_once(self):
         self._dispatch(self._read_line(), accept_events=True)
@@ -91,7 +93,26 @@ class SpotSerialMonitor:
         self._set_indicator(command, f"OK {command}")
 
     def set_available_count(self, available, total):
-        self._set_indicator(f"LCD Smart Parking|{available} / {total} available", "OK LCD")
+        self.set_lcd("Smart Parking", f"{available} / {total} available")
+
+    def set_lcd(self, first, second):
+        self._set_indicator(self._lcd_command(first, second), "OK LCD")
+
+    def send_lcd_message(self, first, second, on_ack):
+        self._send(self._lcd_command(first, second))
+        self.lcd_ack = on_ack
+        self.lcd_deadline = time.monotonic() + self.reply_timeout
+
+    def check_lcd_reply(self):
+        if self.lcd_ack is not None and time.monotonic() >= self.lcd_deadline:
+            raise OSError("Timed out waiting for an LCD acknowledgment")
+
+    @staticmethod
+    def _lcd_command(first, second):
+        for line in (first, second):
+            if len(line) > 16 or "|" in line or any(not 32 <= ord(char) <= 126 for char in line):
+                raise ValueError("LCD lines must contain at most 16 printable ASCII characters without a separator")
+        return f"LCD {first}|{second}"
 
     def _set_indicator(self, command, expected_reply):
         self._send(command)
@@ -160,6 +181,11 @@ class SpotSerialMonitor:
     def _dispatch(self, line, accept_events):
         if line == "READY":
             raise OSError("Arduino restarted; sensor synchronization required")
+        if line == "OK LCD" and self.lcd_ack is not None:
+            self.check_lcd_reply()
+            on_ack, self.lcd_ack = self.lcd_ack, None
+            on_ack()
+            return
         event = SPOT_EVENT.fullmatch(line)
         if accept_events and event:
             spot_id, reading = event.groups()

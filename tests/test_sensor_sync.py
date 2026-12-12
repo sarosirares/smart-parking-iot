@@ -47,6 +47,94 @@ def snapshot(command, readings="1 0 ? 0"):
 
 
 class SerialMonitorTests(unittest.TestCase):
+    def test_contextual_lcd_messages_fit_sixteen_characters(self):
+        readings = [{"id": 19, "spot_number": "P2", "status": "reserved"}]
+        port = FakeSerial(lambda _: [b"OK LCD\n"])
+        monitor = SpotSerialMonitor(port, lambda _: None, Event(), snapshot_interval=2, reply_timeout=1)
+        indicators = IndicatorSync(monitor, lambda: readings)
+        cases = [
+            (("waiting", "entry"), "ENTRY|Show plate"),
+            (("verifying", "entry", "CJ123ABC"), "ENTRY CJ123ABC|Verifying plate"),
+            (("authorized", "entry", "CJ123ABC", 19), "ENTRY CJ123ABC|Welcome! Park P2"),
+            (("authorized", "exit", "CJ123ABC"), "EXIT CJ123ABC|Have a nice day!"),
+            (("parking_full", "entry", "CJ123ABC"), "ENTRY CJ123ABC|Parking full"),
+            (("payment_required", "exit", "CJ123ABC"), "EXIT CJ123ABC|Payment required"),
+            (("extra_fee", "exit", "CJ123ABC"), "EXIT CJ123ABC|Extra fee due"),
+            (("no_session", "exit", "CJ123ABC"), "EXIT CJ123ABC|No session"),
+            (("timeout", "exit"), "EXIT|Scan timed out"),
+            (("ambiguous", None), "ENTRY / EXIT|One lane at time"),
+            (("unspecified", "entry", "CJ123ABC"), "ENTRY CJ123ABC|Access denied"),
+        ]
+        with patch("hardware.sync_sensors.time.monotonic", return_value=100) as clock:
+            for args, lines in cases:
+                with self.subTest(event=args[0]):
+                    indicators.notify(*args)
+                    indicators.cycle()
+                    self.assertEqual(port.commands[-1], f"LCD {lines}")
+                    self.assertTrue(all(len(line) <= 16 for line in lines.split("|")))
+                    monitor.poll_once()
+                    clock.return_value += 5
+
+    def test_lcd_final_messages_hold_from_ack_and_restore_latest_count(self):
+        readings = [{"id": 1, "spot_number": "P1", "status": "available"}]
+        with patch("hardware.sync_sensors.time.monotonic", return_value=100) as clock:
+            def respond(command):
+                if command.startswith("LCD "):
+                    clock.return_value += 0.2
+                    return [b"OK LCD\n"]
+                return [f"OK {command}\n".encode()]
+
+            port = FakeSerial(respond)
+            monitor = SpotSerialMonitor(port, lambda _: None, Event(), snapshot_interval=2, reply_timeout=1)
+            indicators = IndicatorSync(monitor, lambda: readings)
+            for _ in range(5):
+                indicators.cycle()
+            clock.return_value = 101
+            indicators.notify("authorized", "entry", "CJ12ABC", 1)
+            indicators.cycle()
+            monitor.poll_once()
+            indicators.notify("extra_fee", "exit", "B12ABC")
+            readings[0]["status"] = "reserved"
+            for now in (103, 106.1):
+                clock.return_value = now
+                indicators.cycle()
+            self.assertEqual([cmd for cmd in port.commands if cmd.startswith("LCD ")][-1],
+                             "LCD ENTRY CJ12ABC|Welcome! Park P1")
+            self.assertIn("SPOT 0 ASSIGNED", port.commands)
+            clock.return_value = 106.2
+            indicators.cycle()
+            self.assertEqual(port.commands[-1], "LCD EXIT B12ABC|Extra fee due")
+            monitor.poll_once()
+            clock.return_value = 112
+            indicators.cycle()
+            self.assertEqual(port.commands[-1], "LCD Smart Parking|0 / 4 available")
+
+    def test_lcd_queue_is_bounded_and_new_connection_has_no_pending_messages(self):
+        indicators = IndicatorSync(None, lambda: [])
+        indicators.notify("waiting", "entry")
+        indicators.notify("cancelled", "entry")
+        self.assertFalse(indicators.messages)
+        for _ in range(20):
+            indicators.notify("denied", "entry", "CJ12ABC")
+        self.assertEqual(len(indicators.messages), 8)
+        self.assertFalse(IndicatorSync(None, lambda: []).messages)
+
+    def test_barrier_command_can_run_while_lcd_acknowledgment_is_pending(self):
+        def respond(command):
+            if command == "B 0 OPEN":
+                return [b"OK LCD\n", b"OK B 0 90\n"]
+            return []
+
+        port = FakeSerial(respond)
+        monitor = SpotSerialMonitor(port, lambda _: None, Event(), snapshot_interval=2, reply_timeout=1)
+        indicators = IndicatorSync(monitor, lambda: [])
+        indicators.notify("verifying", "entry", "CJ12ABC")
+        indicators.cycle()
+        self.assertTrue(indicators.message_in_flight)
+        monitor.command_barrier(0, "OPEN", 90)
+        self.assertFalse(indicators.message_in_flight)
+        self.assertEqual(port.commands, ["LCD ENTRY CJ12ABC|Verifying plate", "B 0 OPEN"])
+
     def test_indicators_send_only_changes_and_resend_after_reconnect(self):
         readings = dict(zip(("P1", "P2", "P3", "P4"), ("available", "reserved", "occupied", "unknown")))
         updates = []
@@ -254,6 +342,29 @@ class SensorDatabaseTests(unittest.TestCase):
         response = self.client.get("/api/parking/spots")
         self.assertEqual(response.status_code, 200)
         return response.get_json()["spots"]
+
+    def test_existing_denials_provide_display_reasons(self):
+        with self.assertRaises(parking_sessions.EntryConflict) as full:
+            parking_sessions.authorize_entry(self.db, "B12ABC")
+        self.assertEqual(full.exception.reason, "parking_full")
+        with self.assertRaises(parking_sessions.ExitConflict) as missing:
+            parking_sessions.authorize_exit(self.db, "B12ABC")
+        self.assertEqual(missing.exception.reason, "no_session")
+        session_id = self.db.execute(
+            "INSERT INTO parking_sessions (license_plate, spot_id, entry_time, status) "
+            "VALUES ('B12ABC', 1, ?, 'active')", (NOW - 30,),
+        ).lastrowid
+        with self.assertRaises(parking_sessions.ExitConflict) as unpaid:
+            parking_sessions.authorize_exit(self.db, "B12ABC")
+        self.assertEqual(unpaid.exception.reason, "payment_required")
+        self.db.execute(
+            "INSERT INTO payments (session_id, amount, paid_at, valid_until) VALUES (?, 9, ?, ?)",
+            (session_id, NOW - 10, NOW),
+        )
+        self.db.execute("UPDATE parking_sessions SET status = 'paid' WHERE id = ?", (session_id,))
+        with self.assertRaises(parking_sessions.ExitConflict) as expired:
+            parking_sessions.authorize_exit(self.db, "B12ABC")
+        self.assertEqual(expired.exception.reason, "extra_fee")
 
     def test_indicator_source_matches_web_and_releases_expired_reservations(self):
         publish_readings(self.db, {"P1": False, "P2": True, "P4": False})

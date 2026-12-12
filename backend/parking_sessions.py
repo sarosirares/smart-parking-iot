@@ -9,11 +9,17 @@ from dataclasses import dataclass
 from . import database, payments
 
 
-class EntryConflict(ValueError):
+class AuthorizationConflict(ValueError):
+    def __init__(self, message, *, reason=None):
+        super().__init__(message)
+        self.reason = reason
+
+
+class EntryConflict(AuthorizationConflict):
     """Entry cannot be authorized or confirmed with the current allocation."""
 
 
-class ExitConflict(ValueError):
+class ExitConflict(AuthorizationConflict):
     """Exit cannot be authorized or confirmed for the current session."""
 
 
@@ -124,7 +130,7 @@ def _entry_assignment(connection, plate, now):
         return EntryAssignment(plate, reservation["spot_id"], reservation["id"], reservation["expires_at"])
     spot = select_guest_spot(connection, now=now)
     if spot is None:
-        raise EntryConflict("No confirmed available spot for guest parking.")
+        raise EntryConflict("No confirmed available spot for guest parking.", reason="parking_full")
     return EntryAssignment(plate, spot["id"], None)
 
 
@@ -222,7 +228,7 @@ def authorize_exit(connection, raw_plate):
         now = int(time.time())
         session = find_unfinished_session(connection, raw_plate)
         if session is None:
-            raise ExitConflict("No unfinished parking session for this plate.")
+            raise ExitConflict("No unfinished parking session for this plate.", reason="no_session")
 
         pending = connection.execute(
             "SELECT * FROM exit_authorizations WHERE session_id = ? AND status = 'pending'",
@@ -235,7 +241,8 @@ def authorize_exit(connection, raw_plate):
 
         payment = payments.latest_payment(connection, session["id"])
         if session["status"] != "paid" or not payments.payment_is_valid(payment, now):
-            raise ExitConflict("The latest payment must be valid to authorize exit.")
+            reason = "extra_fee" if payment is not None and payment["valid_until"] <= now else "payment_required"
+            raise ExitConflict("The latest payment must be valid to authorize exit.", reason=reason)
 
         if pending is not None:
             if now < pending["issued_at"]:

@@ -189,6 +189,7 @@ class BarrierBench:
         self.recognition_attempt = None
         self.recognition_ambiguous = False
         self.auto_confirm = auto_confirm
+        self.notify = lambda *args: None
 
     def attach(self, monitor):
         self.link_lost("Awaiting lane snapshot and explicit operator re-arm")
@@ -336,6 +337,7 @@ class BarrierBench:
     def _cancel_recognition(self):
         if self.recognition_attempt is not None:
             self.recognition_attempt.cancelled.set()
+            self.notify("cancelled", self.recognition_attempt.lane)
             self.recognition_attempt = None
 
     def _unambiguous(self, lane):
@@ -354,6 +356,7 @@ class BarrierBench:
         if all(detected is True for detected in detections):
             if not self.recognition_ambiguous:
                 print("Both lanes detected. Clear both lanes before another recognition attempt.", flush=True)
+                self.notify("ambiguous", None)
             self.recognition_ambiguous = True
         elif all(detected is False for detected in detections):
             self.recognition_ambiguous = False
@@ -365,11 +368,15 @@ class BarrierBench:
             attempt = RecognitionAttempt(rising_lane, state.detected_at + self.controller.detection_timeout)
             if self.recognizer.submit(attempt):
                 self.recognition_attempt = attempt
+                self.notify("waiting", rising_lane)
 
     def _recognize(self):
         attempt = self.recognition_attempt
         if attempt is not None and (not attempt.is_current() or not self._waiting_for_recognition(attempt.lane)):
+            timed_out = not attempt.is_current() and self.armed and self._fresh() and self._unambiguous(attempt.lane)
             self._cancel_recognition()
+            if timed_out:
+                self.notify("timeout", attempt.lane)
         try:
             attempt, plate = self.recognizer.results.get_nowait()
         except Empty:
@@ -381,7 +388,19 @@ class BarrierBench:
                 and not self.monitor.stop.is_set() and self._waiting_for_recognition(attempt.lane)):
             # Only this thread can authorize or access serial and SQLite.
             self._cancel_recognition()
-            print("ALPR authorization:", self.controller.submit_plate(attempt.lane, plate), flush=True)
+            self.notify("verifying", attempt.lane, plate)
+            try:
+                authorization = self.controller.submit_plate(attempt.lane, plate)
+            except ValueError as error:
+                self.notify(getattr(error, "reason", None) or "denied", attempt.lane, plate)
+                raise
+            state = self.controller.lanes[attempt.lane]
+            if state.phase == "open":
+                self.notify("authorized", attempt.lane, plate,
+                            state.permit["spot_id"] if attempt.lane == "entry" else None)
+            else:
+                self.notify("denied", attempt.lane, plate)
+            print("ALPR authorization:", authorization, flush=True)
 
     def _operate(self, args):
         if not args:
