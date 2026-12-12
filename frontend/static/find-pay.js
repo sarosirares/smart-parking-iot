@@ -13,6 +13,10 @@ const summaries = {
 };
 let current = null;
 let pending = false;
+let refreshTimer;
+let displayTimer;
+let retryAfter = 0;
+const REFRESH_MS = 5000;
 
 function formatTime(seconds) {
     return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
@@ -25,6 +29,8 @@ function setPending(value) {
 }
 
 function clearResult() {
+    clearTimeout(refreshTimer);
+    clearInterval(displayTimer);
     current = null;
     result.hidden = true;
     payment.hidden = true;
@@ -39,7 +45,15 @@ async function post(form, body) {
         signal: AbortSignal.timeout(10000),
     });
     const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "The request could not be completed.");
+    if (!response.ok) {
+        const error = new Error(data.error || "The request could not be completed.");
+        error.status = response.status;
+        if (response.status === 429) {
+            const seconds = Number(response.headers.get("Retry-After"));
+            retryAfter = performance.now() + (seconds > 0 ? seconds : 60) * 1000;
+        }
+        throw error;
+    }
     return data;
 }
 
@@ -53,26 +67,67 @@ function render(data, measuredAt) {
     payment.hidden = !data.quote;
     result.hidden = false;
     updateTimers();
+    clearInterval(displayTimer);
+    displayTimer = setInterval(updateTimers, 1000);
+}
+
+function scheduleRefresh() {
+    clearTimeout(refreshTimer);
+    if (current) {
+        refreshTimer = setTimeout(refreshSession, Math.max(REFRESH_MS, retryAfter - performance.now()));
+    }
+}
+
+function refreshSession() {
+    if (!current) return;
+    if (pending) {
+        scheduleRefresh();
+        return;
+    }
+    const body = new FormData(lookup);
+    body.set("license_plate", current.license_plate);
+    body.set("session_reference", current.session_reference);
+    find(body, current.session_reference);
 }
 
 async function find(body, expectedReference = null) {
     if (pending) return;
-    clearResult();
+    if (performance.now() < retryAfter) {
+        scheduleRefresh();
+        notice.textContent = "Too many lookups. Please wait and try again.";
+        return;
+    }
+    if (!expectedReference) clearResult();
     notice.textContent = "";
     setPending(true);
     try {
         const started = performance.now();
         const data = await post(lookup, body);
         if (expectedReference && data.session_reference !== expectedReference) {
-            notice.textContent = "The original session ended. Look up the plate again to review the new session.";
+            endSession();
             return;
         }
         render(data, (started + performance.now()) / 2);
     } catch (error) {
-        notice.textContent = error.name === "TimeoutError" ? "The lookup timed out. Try again." : error.message;
+        if (expectedReference && error.status === 404) {
+            endSession();
+        } else {
+            if (expectedReference) {
+                current.quote = null;
+                payment.elements.quote.value = "";
+                payment.hidden = true;
+            }
+            notice.textContent = error.name === "TimeoutError" ? "The lookup timed out. Try again." : error.message;
+        }
     } finally {
         setPending(false);
+        scheduleRefresh();
     }
+}
+
+function endSession() {
+    clearResult();
+    notice.textContent = "The original parking session is no longer active. Look up the plate again to start a new lookup.";
 }
 
 function updateTimers() {
@@ -83,11 +138,6 @@ function updateTimers() {
     if (grace.hidden) return;
     const remaining = Math.max(0, current.grace_seconds_remaining - elapsed);
     grace.textContent = remaining ? `Time to leave: ${formatTime(remaining)}` : "Exit window expired.";
-    if (!remaining && !pending) {
-        const body = new FormData(lookup);
-        body.set("license_plate", current.license_plate);
-        find(body, current.session_reference);
-    }
 }
 
 lookup.addEventListener("submit", (event) => {
@@ -100,6 +150,7 @@ payment.addEventListener("submit", async (event) => {
     if (pending || !current?.quote) return;
     const body = new FormData(payment);
     notice.textContent = "";
+    clearTimeout(refreshTimer);
     setPending(true);
     try {
         const started = performance.now();
@@ -112,8 +163,8 @@ payment.addEventListener("submit", async (event) => {
             : error.message;
     } finally {
         setPending(false);
+        scheduleRefresh();
     }
 });
 
-setInterval(updateTimers, 1000);
 window.addEventListener("focus", updateTimers);

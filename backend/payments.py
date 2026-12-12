@@ -19,7 +19,10 @@ LOOKUPS_PER_MINUTE = 30
 LATEST_PAYMENT_ORDER = "ORDER BY paid_at DESC, id DESC LIMIT 1"
 SESSION_WITH_PAYMENT = f"""
     SELECT s.id, s.user_id, s.license_plate, s.entry_time, s.exit_time, s.status, spot.spot_number,
-           payment.id AS payment_id, payment.paid_at, payment.valid_until
+           payment.id AS payment_id, payment.paid_at, payment.valid_until,
+           CASE WHEN s.status = 'completed' THEN COALESCE((
+               SELECT SUM(amount) FROM payments WHERE session_id = s.id
+           ), 0) END AS total_paid_bani
     FROM parking_sessions AS s
     JOIN parking_spots AS spot ON spot.id = s.spot_id
     LEFT JOIN payments AS payment ON payment.id = (
@@ -123,7 +126,8 @@ def account_sessions(connection, user_id, now):
     )
     return [
         {**_summary(row, now, "account"), "id": row["id"], "spot_number": row["spot_number"],
-         "entry_time": row["entry_time"], "exit_time": row["exit_time"]}
+         "entry_time": row["entry_time"], "exit_time": row["exit_time"],
+         **({"total_paid_bani": row["total_paid_bani"]} if row["status"] == "completed" else {})}
         for row in rows
     ]
 
@@ -202,22 +206,31 @@ def create_blueprint(get_db):
     @payments.post("/api/find-pay/lookup")
     def lookup():
         nonlocal lookup_minute
-        minute = int(time.monotonic()) // 60
         address = request.remote_addr
         with lookup_lock:
+            elapsed = int(time.monotonic())
+            minute, second = divmod(elapsed, 60)
             if lookup_minute != minute:
                 lookup_minute = minute
                 lookup_counts.clear()
             used = lookup_counts.get(address, 0)
             if used >= LOOKUPS_PER_MINUTE:
-                return jsonify(error="Too many lookups. Please wait a minute and try again."), 429
+                return jsonify(error="Too many lookups. Please wait and try again."), 429, {
+                    "Retry-After": str(60 - second),
+                }
             lookup_counts[address] = used + 1
         try:
             plate = database.normalize_license_plate(request.form.get("license_plate", ""))
         except ValueError as error:
             return jsonify(error=str(error)), 400
         row = _current_session(get_db(), plate=plate)
-        if row is None:
+        reference = request.form.get("session_reference")
+        if row is None or (
+            reference is not None and (
+                len(reference) != 64 or not reference.isascii()
+                or not hmac.compare_digest(reference, _fingerprint(row, "lookup").decode("ascii"))
+            )
+        ):
             return jsonify(error="No current parking session for this plate."), 404
         return jsonify(_summary(row, int(time.time()), "public"))
 

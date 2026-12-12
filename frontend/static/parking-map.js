@@ -202,7 +202,8 @@ function renderParkingSessions(sessions, now) {
         item.append(details);
         if (session.payment_state === "completed") {
             const exit = new Date(session.exit_time * 1000).toLocaleString("en-GB");
-            details.textContent = `Exited ${exit} · Parked for ${formatDuration(session.elapsed_seconds)}`;
+            details.textContent = `Exited ${exit} · Parked for ${formatDuration(session.elapsed_seconds)}`
+                + ` · Total paid: ${(session.total_paid_bani / 100).toFixed(2)} RON`;
             completedSessions.append(item);
             continue;
         }

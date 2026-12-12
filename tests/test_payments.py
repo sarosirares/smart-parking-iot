@@ -68,9 +68,12 @@ class PaymentTests(unittest.TestCase):
             f"/api/parking/sessions/{session_id}/pay", data={"csrf_token": csrf, "quote": quote}
         )
 
-    def lookup(self, plate="B123ABC", *, client=None, csrf=CSRF):
+    def lookup(self, plate="B123ABC", *, client=None, csrf=CSRF, reference=None):
+        data = {"csrf_token": csrf, "license_plate": plate}
+        if reference is not None:
+            data["session_reference"] = reference
         return (client or self.guest).post(
-            "/api/find-pay/lookup", data={"csrf_token": csrf, "license_plate": plate}
+            "/api/find-pay/lookup", data=data
         )
 
     def public_pay(self, quote, plate="B123ABC", *, client=None, csrf=CSRF):
@@ -252,9 +255,41 @@ class PaymentTests(unittest.TestCase):
         self.assertEqual(self.recorded_payments(1), [(9, NOW, NOW + 900)])
 
     def test_public_lookup_throttle(self):
-        with patch.object(payments, "LOOKUPS_PER_MINUTE", 2), patch.object(payments.time, "monotonic", return_value=60):
-            self.assertEqual(self.lookup().status_code, 200)
-            self.assertEqual(self.lookup().status_code, 200)
-            self.assertEqual(self.lookup().status_code, 429)
+        with patch.object(payments, "LOOKUPS_PER_MINUTE", 2), patch.object(payments.time, "monotonic", return_value=77):
+            reference = self.lookup().get_json()["session_reference"]
+            self.assertEqual(self.lookup(reference=reference).status_code, 200)
+            limited = self.lookup(reference=reference)
+            self.assertEqual(limited.status_code, 429)
+            self.assertEqual(limited.headers["Retry-After"], "43")
         with patch.object(payments.time, "monotonic", return_value=120):
             self.assertEqual(self.lookup().status_code, 200)
+
+    def test_public_refresh_stays_bound_to_original_session_and_browser(self):
+        initial = self.lookup().get_json()
+        reference = initial["session_reference"]
+        refresh = self.lookup(reference=reference)
+        self.assertEqual(refresh.status_code, 200)
+        self.assertEqual(set(refresh.get_json()), set(initial))
+        other = self.client_for(csrf="b" * 43)
+        self.assertEqual(self.lookup(client=other, csrf="b" * 43, reference=reference).status_code, 404)
+        self.assertEqual(self.lookup(reference="é" * 64).status_code, 404)
+
+        self.db.execute("UPDATE parking_sessions SET status = 'completed', exit_time = ? WHERE id = 2", (NOW,))
+        departed = self.lookup(reference=reference)
+        self.assertEqual(departed.status_code, 404)
+        self.db.execute(
+            "INSERT INTO parking_sessions (license_plate, spot_id, entry_time, status) VALUES ('B123ABC', 2, ?, 'active')",
+            (NOW,),
+        )
+        self.assertEqual(self.lookup(reference=reference).get_json(), departed.get_json())
+        self.assertNotEqual(self.lookup().get_json()["session_reference"], reference)
+
+    def test_completed_history_reports_sum_of_actual_payments_to_owner_only(self):
+        self.assertEqual(self.account_pay(self.account_quote()).status_code, 200)
+        self.clock.return_value = NOW + 900
+        self.assertEqual(self.account_pay(self.account_quote()).status_code, 200)
+        self.db.execute("UPDATE parking_sessions SET status = 'completed', exit_time = ? WHERE id = 1", (NOW + 900,))
+        rows = self.alice.get("/api/reservations").get_json()["parking_sessions"]
+        self.assertEqual({row["id"]: row["total_paid_bani"] for row in rows}, {1: 134, 3: 0})
+        self.assertEqual(self.bob.get("/api/reservations").get_json()["parking_sessions"], [])
+        self.assertNotIn("total_paid_bani", self.lookup().get_json())
