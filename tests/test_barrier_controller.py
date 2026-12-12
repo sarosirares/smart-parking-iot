@@ -1,0 +1,144 @@
+import tempfile
+import unittest
+from pathlib import Path
+from threading import Event
+from unittest.mock import patch
+
+from backend import database, parking_sessions
+from hardware.arduino_bridge import SpotSerialMonitor
+from hardware.barrier_controller import BarrierController, SimulatedSerial
+from hardware.sync_sensors import publish_readings
+
+
+class BarrierTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "simulation.sqlite3"
+        database.initialize_database(path)
+        self.db = database.connect(path)
+        self.addCleanup(self.db.close)
+        publish_readings(self.db, {"P1": False})
+        self.commands = []
+        self.controller = BarrierController(self.db, lambda *args: self.commands.append(args))
+        clock = patch("hardware.barrier_controller.time.monotonic", return_value=100)
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+
+    def test_denied_exit_and_duplicate_detection_do_not_send_commands(self):
+        self.controller.on_lane("exit", True)
+        with self.assertRaises(parking_sessions.ExitConflict):
+            self.controller.submit_plate("exit", "CJ12ABC")
+        self.controller.on_lane("exit", True)
+        with self.assertRaisesRegex(ValueError, "fresh detection"):
+            self.controller.submit_plate("exit", "CJ12ABC")
+        self.assertEqual(self.commands, [])
+
+    def test_entry_requires_manual_confirmation_and_stable_clear_for_close(self):
+        self.controller.on_lane("entry", True)
+        self.controller.submit_plate("entry", "CJ12ABC")
+        self.controller.on_lane("entry", False)
+        with self.assertRaisesRegex(ValueError, "continuously clear"):
+            self.controller.confirm_passage("entry")
+        self.assertIsNone(parking_sessions.find_unfinished_session(self.db, "CJ12ABC"))
+        self.clock.return_value += 3
+        self.controller.confirm_passage("entry")
+        with self.assertRaises(ValueError):
+            self.controller.confirm_passage("entry")
+        self.controller.on_lane("entry", True)
+        self.controller.tick()
+        self.assertEqual(self.commands, [(0, "OPEN", 90)])
+        self.controller.on_lane("entry", False)
+        self.clock.return_value += 3
+        self.controller.tick()
+        self.assertEqual(self.commands[-1], (0, "CLOSE", 0))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM parking_sessions").fetchone()[0], 1)
+
+    def test_paid_exit_releases_allocation_only_after_confirmation(self):
+        session = self.db.execute(
+            "INSERT INTO parking_sessions (license_plate, spot_id, entry_time, status) "
+            "VALUES ('B12ABC', 1, unixepoch() - 60, 'paid')"
+        ).lastrowid
+        self.db.execute(
+            "INSERT INTO payments (session_id, amount, paid_at, valid_until) VALUES (?, 9, unixepoch(), unixepoch() + 60)",
+            (session,),
+        )
+        self.controller.on_lane("exit", True)
+        self.controller.submit_plate("exit", "B12ABC")
+        self.assertIsNone(parking_sessions.select_guest_spot(self.db))
+        self.controller.on_lane("exit", False)
+        self.clock.return_value += 3
+        self.controller.confirm_passage("exit")
+        self.controller.tick()
+        self.assertEqual(self.commands, [(1, "OPEN", 90), (1, "CLOSE", 0)])
+        self.assertEqual(parking_sessions.select_guest_spot(self.db)["id"], 1)
+
+    def test_timeout_and_disconnect_never_close_or_confirm(self):
+        self.controller.on_lane("entry", True)
+        self.controller.submit_plate("entry", "CJ12ABC")
+        deadline = self.controller.lanes["entry"].permit["expires_at"]
+        with patch("hardware.barrier_controller.time.time", return_value=deadline):
+            self.controller.tick()
+            with self.assertRaisesRegex(ValueError, "Authorization expired"):
+                self.controller.confirm_passage("entry")
+        self.controller.link_lost()
+        self.controller.on_lane("entry", True)
+        with self.assertRaises(ValueError):
+            self.controller.submit_plate("entry", "CJ12ABC")
+        self.assertEqual(self.commands, [(0, "OPEN", 90)])
+        self.assertIsNone(parking_sessions.find_unfinished_session(self.db, "CJ12ABC"))
+
+    def test_confirmed_passage_can_close_after_permit_expiry(self):
+        self.controller.on_lane("entry", True)
+        self.controller.submit_plate("entry", "CJ12ABC")
+        self.controller.on_lane("entry", False)
+        self.clock.return_value += 3
+        session_id = self.controller.confirm_passage("entry")
+        deadline = self.controller.lanes["entry"].permit["expires_at"]
+        with patch("hardware.barrier_controller.time.time", return_value=deadline):
+            self.assertTrue(self.controller.describe("entry").startswith("confirmed:"))
+            self.controller.on_lane("entry", True)
+            self.controller.tick()
+            self.assertEqual(self.commands, [(0, "OPEN", 90)])
+            self.controller.on_lane("entry", False)
+            self.clock.return_value += 3
+            self.controller.tick()
+        self.assertEqual(self.commands[-1], (0, "CLOSE", 0))
+        self.assertEqual(self.controller.describe("entry"), "idle")
+        self.assertEqual(parking_sessions.find_unfinished_session(self.db, "CJ12ABC")["id"], session_id)
+
+    def test_late_clear_explains_why_confirmation_cannot_fit(self):
+        self.controller.on_lane("entry", True)
+        self.controller.submit_plate("entry", "CJ12ABC")
+        self.controller.on_lane("entry", False)
+        deadline = self.controller.lanes["entry"].permit["expires_at"]
+        with patch("hardware.barrier_controller.time.time", return_value=deadline - 2):
+            with self.assertRaisesRegex(ValueError, "before the continuously clear delay can finish"):
+                self.controller.confirm_passage("entry")
+            self.assertEqual(self.controller.lanes["entry"].phase, "open")
+
+
+class BarrierRoutingTests(unittest.TestCase):
+    def test_interleaved_sensor_frames_and_wrong_reply_do_not_consume_ack(self):
+        lane_events, bay_updates = [], []
+        port = SimulatedSerial()
+        port.frames.extend((b"OK B 1 90\n", b"EVT EXIT 1\n", b"EVT SPOT 0 1\n"))
+        monitor = SpotSerialMonitor(
+            port, bay_updates.append, Event(), snapshot_interval=2, reply_timeout=1,
+            on_lane=lambda *args: lane_events.append(args),
+        )
+        monitor.command_barrier(0, "OPEN", 90)
+        self.assertEqual(lane_events, [("exit", True)])
+        self.assertEqual(bay_updates, [{"P1": True}])
+        self.assertFalse(port.frames)
+
+    def test_missing_ack_and_reset_are_reported(self):
+        port = SimulatedSerial()
+        with patch.object(port, "write", side_effect=len):
+            monitor = SpotSerialMonitor(port, lambda _: None, Event(), snapshot_interval=2, reply_timeout=0.01)
+            port.frames.append(b"OK B 1 90\n")
+            with self.assertRaisesRegex(OSError, "Timed out"):
+                monitor.command_barrier(0, "OPEN", 90)
+            port.frames.append(b"READY\n")
+            with self.assertRaisesRegex(OSError, "restarted"):
+                monitor.command_barrier(0, "OPEN", 90)

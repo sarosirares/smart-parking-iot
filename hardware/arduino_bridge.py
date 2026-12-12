@@ -62,7 +62,7 @@ SPOT_EVENT = re.compile(r"EVT SPOT ([0-3]) ([01?])")
 class SpotSerialMonitor:
     """Read spot events and snapshots over an already opened serial link."""
 
-    def __init__(self, port, publish, stop, *, snapshot_interval, reply_timeout):
+    def __init__(self, port, publish, stop, *, snapshot_interval, reply_timeout, on_lane=None):
         self.port = port
         self.publish = publish
         self.stop = stop
@@ -70,6 +70,18 @@ class SpotSerialMonitor:
         self.reply_timeout = reply_timeout
         self.buffer = bytearray()
         self.discard_frame = False
+        self.on_lane = on_lane
+
+    def poll_once(self):
+        self._dispatch(self._read_line(), accept_events=True)
+
+    def command_barrier(self, barrier_id, action, expected_angle):
+        if barrier_id not in (0, 1) or action not in ("OPEN", "CLOSE"):
+            raise ValueError("Invalid barrier command")
+        self._send(f"B {barrier_id} {action}")
+        expected = f"OK B {barrier_id} {expected_angle}"
+        if self._await(lambda line: line == expected, True) is None:
+            raise OSError("Barrier command was interrupted")
 
     def run(self):
         self._synchronize(accept_events=False)
@@ -79,7 +91,7 @@ class SpotSerialMonitor:
                 self._synchronize(accept_events=True)
                 next_sync = time.monotonic() + self.snapshot_interval
             else:
-                self._dispatch(self._read_line(), accept_events=True)
+                self.poll_once()
 
     def _synchronize(self, *, accept_events):
         self._send("PING")
@@ -120,6 +132,11 @@ class SpotSerialMonitor:
         if accept_events and event:
             spot_id, reading = event.groups()
             self.publish({SPOT_NUMBERS[int(spot_id)]: READINGS[reading]})
+        if accept_events and self.on_lane:
+            lane_event = re.fullmatch(r"EVT (BEAM|EXIT) ([01])", line)
+            if lane_event:
+                sensor, state = lane_event.groups()
+                self.on_lane("entry" if sensor == "BEAM" else "exit", state == "1")
 
     def _read_line(self):
         # A read timeout can split a line. Keep fragments, and discard an
