@@ -28,7 +28,7 @@ const SpotPins SPOTS[4] = {
 LiquidCrystal lcd(44, 45, 46, 47, 48, 49);
 
 // --- Ultrasonic Configuration (Exit + 4 Spots + Entry) ---
-const int ENTRY_THRESHOLD_CM = 10;
+const int ENTRY_THRESHOLD_CM = 25;
 const int EXIT_THRESHOLD_CM = 10;   // Car detected if closer than 10 cm
 const int SPOT_THRESHOLD_CM = 10;   // Car parked if closer than 10 cm
 const int HYSTERESIS_CM     = 3;    // Must clear beyond threshold + 3 cm to reset
