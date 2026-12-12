@@ -54,7 +54,6 @@ class SerialMonitorTests(unittest.TestCase):
         indicators = IndicatorSync(monitor, lambda: readings)
         cases = [
             (("waiting", "entry"), "ENTRY|Show plate"),
-            (("verifying", "entry", "CJ123ABC"), "ENTRY CJ123ABC|Verifying plate"),
             (("authorized", "entry", "CJ123ABC", 19), "ENTRY CJ123ABC|Welcome! Park P2"),
             (("authorized", "exit", "CJ123ABC"), "EXIT CJ123ABC|Have a nice day!"),
             (("parking_full", "entry", "CJ123ABC"), "ENTRY CJ123ABC|Parking full"),
@@ -128,12 +127,12 @@ class SerialMonitorTests(unittest.TestCase):
         port = FakeSerial(respond)
         monitor = SpotSerialMonitor(port, lambda _: None, Event(), snapshot_interval=2, reply_timeout=1)
         indicators = IndicatorSync(monitor, lambda: [])
-        indicators.notify("verifying", "entry", "CJ12ABC")
+        indicators.notify("waiting", "entry")
         indicators.cycle()
         self.assertTrue(indicators.message_in_flight)
         monitor.command_barrier(0, "OPEN", 90)
         self.assertFalse(indicators.message_in_flight)
-        self.assertEqual(port.commands, ["LCD ENTRY CJ12ABC|Verifying plate", "B 0 OPEN"])
+        self.assertEqual(port.commands, ["LCD ENTRY|Show plate", "B 0 OPEN"])
 
     def test_indicators_send_only_changes_and_resend_after_reconnect(self):
         readings = dict(zip(("P1", "P2", "P3", "P4"), ("available", "reserved", "occupied", "unknown")))

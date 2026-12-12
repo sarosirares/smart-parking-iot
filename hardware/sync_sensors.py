@@ -23,7 +23,6 @@ UNKNOWN_SPOTS = dict.fromkeys(SPOT_NUMBERS)
 LED_STATES = {"available": "FREE", "reserved": "ASSIGNED", "occupied": "TAKEN", "unknown": "OFF"}
 LCD_MESSAGES = {
     "waiting": "Show plate",
-    "verifying": "Verifying plate",
     "parking_full": "Parking full",
     "payment_required": "Payment required",
     "extra_fee": "Extra fee due",
@@ -79,7 +78,7 @@ class IndicatorSync:
             second = LCD_MESSAGES.get(event, LCD_MESSAGES["denied"])
         def acknowledge():
             self.message_in_flight = False
-            if event not in ("waiting", "verifying"):
+            if event != "waiting":
                 self.message_until = time.monotonic() + 5
 
         self.monitor.send_lcd_message(first, second, acknowledge)

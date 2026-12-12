@@ -388,7 +388,6 @@ class BarrierBench:
                 and not self.monitor.stop.is_set() and self._waiting_for_recognition(attempt.lane)):
             # Only this thread can authorize or access serial and SQLite.
             self._cancel_recognition()
-            self.notify("verifying", attempt.lane, plate)
             try:
                 authorization = self.controller.submit_plate(attempt.lane, plate)
             except ValueError as error:
