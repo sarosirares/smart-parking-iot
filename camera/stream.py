@@ -1,3 +1,5 @@
+"""Optional camera diagnostic. Run separately from the serial worker camera."""
+
 import threading
 import time
 import cv2
@@ -5,8 +7,7 @@ from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 from picamera2 import Picamera2
 
-from alpr_engine import ALPREngine
-from arduino_bridge import ArduinoBridge
+from .alpr_engine import ALPREngine
 
 app = FastAPI()
 
@@ -29,66 +30,33 @@ lock = threading.Lock()
 latest_frame = None
 latest_results = []
 last_plate = None
-alpr_active_until = 0.0
-beam_broken = False
-
-
-def on_beam_event(broken: bool):
-    global alpr_active_until, beam_broken
-    with lock:
-        beam_broken = broken
-        if broken:
-            # Wake ALPR for 8 seconds when a car arrives
-            alpr_active_until = time.time() + 10.0
-            print("[BEAM] Car detected -> ALPR armed for 8s")
-
-
-mega = ArduinoBridge(on_beam=on_beam_event)
 
 
 def lpr_worker():
-    global latest_results, last_plate, alpr_active_until
+    global latest_frame, latest_results, last_plate
     while True:
-        now = time.time()
+        frame = picam2.capture_array()
+        results, confirmed, _ = engine.process_frame(frame)
         with lock:
-            active = now < alpr_active_until
-            frame_copy = None if (not active or latest_frame is None) else latest_frame.copy()
-
-        if not active or frame_copy is None:
-            time.sleep(0.1)  # ~0% CPU when idle
-            continue
-
-        results, confirmed, ms = engine.process_frame(frame_copy)
-
-        with lock:
+            latest_frame = frame
             latest_results = results
             if confirmed:
                 last_plate = confirmed
-                alpr_active_until = 0.0  # Stop scanning once confirmed
-
-        if confirmed:
-            print(f"[LPR] Confirmed: {confirmed} ({ms:.0f} ms) -> Opening Barrier 0")
-            mega.send("SPOT 0 ASSIGNED")
-            mega.send("B 0 OPEN")
-            # Close barrier automatically after 5 seconds
-            threading.Timer(5.0, lambda: mega.send("B 0 CLOSE")).start()
-
-        time.sleep(0.5)  # Your 40%-load sweet spot while active
+        time.sleep(0.5)
 
 
 threading.Thread(target=lpr_worker, daemon=True).start()
 
 
 def generate_frames():
-    global latest_frame
     while True:
-        frame = picam2.capture_array()
-
         with lock:
-            latest_frame = frame
+            frame = None if latest_frame is None else latest_frame.copy()
             results = list(latest_results)
-            active = time.time() < alpr_active_until
             plate = last_plate
+        if frame is None:
+            time.sleep(0.08)
+            continue
 
         for r in results:
             box = r.detection.bounding_box
@@ -100,9 +68,6 @@ def generate_frames():
                 cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2,
             )
 
-        status = "SCANNING" if active else "IDLE"
-        color = (0, 255, 255) if active else (200, 200, 200)
-        cv2.putText(frame, f"ALPR: {status}", (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
         if plate:
             cv2.putText(frame, f"LAST: {plate}", (15, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
 
@@ -125,7 +90,6 @@ def video_feed():
 def get_status():
     with lock:
         return {
-            "beam_broken": beam_broken,
-            "alpr_active": time.time() < alpr_active_until,
+            "alpr_active": latest_frame is not None,
             "last_plate": last_plate,
         }

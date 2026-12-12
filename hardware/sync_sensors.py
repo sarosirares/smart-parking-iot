@@ -119,11 +119,15 @@ def main():
     parser.add_argument("--retry-max", type=positive_seconds, default=5.0, help="Maximum reconnect delay in seconds")
     parser.add_argument("--barrier-bench", action="store_true",
                         help="Enable terminal barrier tests with BOTH barrier arms disconnected")
+    parser.add_argument("--alpr-lane", choices=("entry", "exit"), nargs="?", const="entry",
+                        help="Enable camera recognition for one verified lane (entry when omitted)")
     parser.add_argument("--lane-max-age", type=positive_seconds, default=8.0,
                         help="Barrier bench lane snapshot freshness limit in seconds")
     parser.add_argument("--clear-delay", type=positive_seconds, default=3.0,
                         help="Continuously clear delay before passage confirmation and closing")
     args = parser.parse_args()
+    if args.alpr_lane and not args.barrier_bench:
+        parser.error("--alpr-lane requires --barrier-bench")
     if not args.port:
         parser.error("Set --port or SMART_PARKING_SERIAL_PORT")
     if args.baud <= 0 or args.read_timeout > args.reply_timeout or args.retry_interval > args.retry_max:
@@ -158,14 +162,21 @@ def main():
                 exclusive=True if os.name == "posix" else None,
             )
 
-        bench = None
+        bench = recognizer = None
         if args.barrier_bench:
             from .barrier_controller import BarrierBench
 
             print("BARRIER BENCH: disconnect both barrier arms before operating. "
                   "Commands: status, rearm, plate LANE PLATE, passed LANE, quit", flush=True)
             commands = Queue(maxsize=16)
-            bench = BarrierBench(connection, commands, max_age=args.lane_max_age, clear_delay=args.clear_delay)
+            if args.alpr_lane:
+                from camera.recognition_worker import RecognitionWorker
+
+                recognizer = RecognitionWorker()
+            bench = BarrierBench(
+                connection, commands, max_age=args.lane_max_age, clear_delay=args.clear_delay,
+                recognizer=recognizer, recognition_lane=args.alpr_lane or "entry",
+            )
             Thread(target=read_bench_commands, args=(commands, stop), daemon=True).start()
 
         try:
@@ -176,6 +187,10 @@ def main():
             )
         except KeyboardInterrupt:
             pass
+        finally:
+            stop.set()
+            if recognizer is not None:
+                recognizer.close()
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 
 from backend import database, parking_sessions
+from camera.recognition_worker import RecognitionAttempt
 
 from .arduino_bridge import SpotSerialMonitor
 from .sync_sensors import publish_readings
@@ -162,7 +163,8 @@ class BarrierController:
 class BarrierBench:
     """Run operator commands, serial I/O and database work on the worker thread."""
 
-    def __init__(self, connection, commands, *, max_age, clear_delay=3.0, detection_timeout=15.0):
+    def __init__(self, connection, commands, *, max_age, clear_delay=3.0, detection_timeout=15.0,
+                 recognizer=None, recognition_lane="entry"):
         self.commands = commands
         self.max_age = max_age
         self.controller = BarrierController(
@@ -171,6 +173,9 @@ class BarrierBench:
         self.armed = False
         self.snapshot_at = None
         self.monitor = None
+        self.recognizer = recognizer
+        self.recognition_lane = recognition_lane
+        self.recognition_attempt = None
 
     def attach(self, monitor):
         self.link_lost("Awaiting lane snapshot and explicit operator re-arm")
@@ -180,6 +185,7 @@ class BarrierBench:
         monitor.on_cycle = self.cycle
 
     def link_lost(self, reason):
+        self._cancel_recognition()
         self.armed = False
         self.snapshot_at = None
         self.controller.link_lost(reason)
@@ -190,6 +196,8 @@ class BarrierBench:
                 break
 
     def on_lane(self, lane, detected):
+        if lane == self.recognition_lane and detected is not True:
+            self._cancel_recognition()
         if detected is None and self.armed:
             self.link_lost(f"{lane} lane reading became unknown")
         self.controller.on_lane(lane, detected)
@@ -238,6 +246,8 @@ class BarrierBench:
             self._operate(shlex.split(line))
             if self.armed:
                 self.controller.tick()
+            if self.recognizer is not None:
+                self._recognize()
         except ValueError as error:
             print(error, flush=True)
         finally:
@@ -247,6 +257,32 @@ class BarrierBench:
                 if fault:
                     self.link_lost(fault)
                     print(f"Disarmed: {fault}", flush=True)
+
+    def _cancel_recognition(self):
+        if self.recognition_attempt is not None:
+            self.recognition_attempt.cancelled.set()
+            self.recognition_attempt = None
+
+    def _recognize(self):
+        lane = self.recognition_lane
+        state = self.controller.lanes[lane]
+        waiting = self.armed and self._fresh() and state.phase == "waiting" and state.detected is True
+        if not waiting:
+            self._cancel_recognition()
+        try:
+            attempt, plate = self.recognizer.results.get_nowait()
+        except Empty:
+            pass
+        else:
+            if waiting and attempt is self.recognition_attempt and attempt.is_current():
+                # Only this thread can authorize or access serial and SQLite.
+                self._cancel_recognition()
+                print("ALPR authorization:", self.controller.submit_plate(lane, plate), flush=True)
+                return
+        if waiting and self.recognition_attempt is None:
+            attempt = RecognitionAttempt(lane, state.detected_at + self.controller.detection_timeout)
+            if attempt.is_current() and self.recognizer.submit(attempt):
+                self.recognition_attempt = attempt
 
     def _operate(self, args):
         if not args:

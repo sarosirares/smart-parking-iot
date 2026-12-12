@@ -1,11 +1,15 @@
 import tempfile
+import time
 import unittest
 from pathlib import Path
-from queue import Queue
+from queue import Queue, SimpleQueue
 from threading import Event
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from backend import database, parking_sessions
+from camera.alpr_engine import ALPREngine
+from camera.recognition_worker import RecognitionAttempt, RecognitionWorker
 from hardware.arduino_bridge import SpotSerialMonitor
 from hardware.barrier_controller import BarrierBench, BarrierController, SimulatedSerial
 from hardware.sync_sensors import publish_readings
@@ -168,8 +172,110 @@ class BarrierTests(unittest.TestCase):
                 self.assertFalse(bench.armed)
                 self.assertIsNone(bench.snapshot_at)
 
+    def test_alpr_result_requires_current_detection_after_clear_timeout_and_reconnect(self):
+        requests, commands = [], []
+        recognizer = SimpleNamespace(
+            results=SimpleQueue(), submit=lambda attempt: requests.append(attempt) or True,
+        )
+        bench = BarrierBench(self.db, Queue(), max_age=8, recognizer=recognizer)
+
+        class Monitor:
+            stop = Event()
+            readings = {"entry": False, "exit": False}
+
+            def refresh_lanes(self):
+                bench.on_snapshot(self.readings)
+
+            def command_barrier(self, *args):
+                commands.append(args)
+
+        monitor = Monitor()
+        bench.attach(monitor)
+        monitor.refresh_lanes()
+        bench._operate(["rearm"])
+        bench.on_lane("exit", True)
+        bench.cycle()
+        self.assertEqual(requests, [])
+        bench.on_lane("entry", True)
+        bench.cycle()
+        self.assertEqual(requests[-1].lane, "entry")
+        for outcome in ("clear", "timeout", "reconnect"):
+            with self.subTest(outcome=outcome):
+                attempt = requests[-1]
+                if outcome == "timeout":
+                    self.clock.return_value += 15
+                    bench.on_snapshot({"entry": True, "exit": False})
+                    recognizer.results.put((attempt, "CJ12ABC"))
+                    bench.cycle()
+                    self.assertEqual(commands, [])
+                elif outcome == "reconnect":
+                    bench.attach(monitor)
+                bench.on_lane("entry", False)
+                if outcome == "reconnect":
+                    monitor.refresh_lanes()
+                    bench._operate(["rearm"])
+                bench.on_lane("entry", True)
+                recognizer.results.put((attempt, "CJ12ABC"))
+                bench.cycle()
+                self.assertEqual(commands, [])
+                self.assertIsNot(requests[-1], attempt)
+        monitor.readings = {"entry": True, "exit": False}
+        recognizer.results.put((requests[-1], "CJ12ABC"))
+        bench.cycle()
+        self.assertEqual(commands, [(0, "OPEN", 90)])
+        self.assertIsNone(parking_sessions.find_unfinished_session(self.db, "CJ12ABC"))
+
 
 class BarrierRoutingTests(unittest.TestCase):
+    def test_alpr_counts_distinct_frames_and_resets_ambiguous_consensus(self):
+        def result(plate):
+            return SimpleNamespace(ocr=SimpleNamespace(text=plate, confidence=0.95))
+
+        one = result("CJ12ABC")
+        prediction = SimpleNamespace(predict=lambda frame: frame)
+        with patch.dict("sys.modules", {"fast_alpr": SimpleNamespace(ALPR=lambda **_: prediction)}):
+            engine = ALPREngine(confirm_frames=2, cooldown_sec=0)
+        self.assertIsNone(engine.process_frame([one, one])[1])
+        self.assertIsNone(engine.process_frame([one, result("B12ABC")])[1])
+        self.assertIsNone(engine.process_frame([one])[1])
+        self.assertEqual(engine.process_frame([one])[1], "CJ12ABC")
+        engine.reset_attempt()
+        self.assertIsNone(engine.process_frame([one])[1])
+
+    def test_camera_captures_without_browser_and_inference_does_not_block_serial(self):
+        inference_started, release_inference, camera_closed = Event(), Event(), Event()
+        captured = []
+        camera = SimpleNamespace(
+            capture_array=lambda: captured.append("camera frame") or captured[-1],
+            close=camera_closed.set,
+        )
+
+        def inference(frame):
+            self.assertEqual(frame, "camera frame")
+            inference_started.set()
+            release_inference.wait(3)
+            return [], "CJ12ABC", 0
+
+        worker = RecognitionWorker(
+            camera_factory=lambda: camera,
+            engine_factory=lambda: SimpleNamespace(reset_attempt=lambda: None, process_frame=inference),
+        )
+        try:
+            attempt = RecognitionAttempt("entry", time.monotonic() + 5)
+            self.assertTrue(worker.submit(attempt))
+            self.assertTrue(inference_started.wait(2))
+            updates, port = [], SimulatedSerial()
+            port.frames.append(b"EVT SPOT 0 1\n")
+            monitor = SpotSerialMonitor(port, updates.append, Event(), snapshot_interval=2, reply_timeout=1)
+            monitor.poll_once()
+            self.assertEqual(updates, [{"P1": True}])
+            release_inference.set()
+            self.assertEqual(worker.results.get(timeout=2), (attempt, "CJ12ABC"))
+        finally:
+            release_inference.set()
+            worker.close()
+        self.assertTrue(camera_closed.is_set())
+
     def test_interleaved_sensor_frames_and_wrong_reply_do_not_consume_ack(self):
         lane_events, bay_updates = [], []
         port = SimulatedSerial()

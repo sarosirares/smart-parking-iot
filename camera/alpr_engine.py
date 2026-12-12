@@ -1,7 +1,6 @@
 import re
 import time
 from collections import Counter, deque
-from fast_alpr import ALPR
 
 # Standard Romanian plate formats:
 # - Bucharest: B + 2 or 3 digits + 3 letters (e.g., B123ABC)
@@ -19,6 +18,8 @@ class ALPREngine:
         confirm_frames: int = 3,
         cooldown_sec: float = 10.0,
     ):
+        from fast_alpr import ALPR
+
         self.alpr = ALPR(detector_model=detector_model, ocr_model=ocr_model)
         self.strict_ro = strict_ro
         self.min_ocr_conf = min_ocr_conf
@@ -40,6 +41,9 @@ class ALPREngine:
             return bool(RO_PLATE_RE.match(text))
         return True
 
+    def reset_attempt(self):
+        self._window.clear()
+
     def process_frame(self, frame):
         """
         Runs ALPR on a single RGB/BGR frame.
@@ -52,6 +56,7 @@ class ALPREngine:
         confirmed_plate = None
         now = time.time()
 
+        candidates = set()
         for r in results:
             if not r.ocr or not r.ocr.text:
                 continue
@@ -67,16 +72,19 @@ class ALPREngine:
             if not self.is_valid_plate(plate):
                 continue
 
-            self._window.append(plate)
+            candidates.add(plate)
 
-            # Check if this plate appeared enough times in the recent window
+        if len(candidates) > 1:
+            self.reset_attempt()
+        else:
+            plate = next(iter(candidates), None)
+            self._window.append(plate)
             counts = Counter(self._window)
-            if counts[plate] >= self.confirm_frames:
+            if plate is not None and counts[plate] >= self.confirm_frames:
                 last_seen = self._last_confirmed.get(plate, 0.0)
                 if now - last_seen >= self.cooldown_sec:
                     self._last_confirmed[plate] = now
                     self._window.clear()
                     confirmed_plate = plate
-                    break
 
         return results, confirmed_plate, infer_ms
