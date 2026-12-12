@@ -28,6 +28,8 @@ LCD_MESSAGES = {
     "parking_full": "Parking full",
     "payment_required": "Payment required",
     "extra_fee": "Extra fee due",
+    "spot_occupied": "Spot occupied",
+    "spot_unknown": "Spot unknown",
     "no_session": "No session",
     "timeout": "Scan timed out",
     "ambiguous": "One lane at time",

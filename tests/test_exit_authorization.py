@@ -30,7 +30,9 @@ class ExitAuthorizationTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop("SMART_PARKING_EXIT_TIMEOUT_SECONDS", None)
+        os.environ.pop("SMART_PARKING_SENSOR_MAX_AGE_SECONDS", None)
         self.session_id = self.insert_session()
+        self.set_sensor(1, False)
 
     def insert_session(self, plate="B12ABC", spot=1, status="active"):
         return self.db.execute(
@@ -53,10 +55,10 @@ class ExitAuthorizationTests(unittest.TestCase):
             "SELECT status, exit_time FROM parking_sessions WHERE id = ?", (self.session_id,)
         ).fetchone())
 
-    def set_sensor(self, spot, reading):
+    def set_sensor(self, spot, reading, *, updated_at=NOW):
         self.db.execute(
             "UPDATE parking_spots SET is_occupied = ?, updated_at = ? WHERE id = ?",
-            (reading, None if reading is None else NOW, spot),
+            (reading, None if reading is None else updated_at, spot),
         )
 
     def test_denies_unknown_invalid_unpaid_and_paid_without_payment(self):
@@ -95,6 +97,46 @@ class ExitAuthorizationTests(unittest.TestCase):
         self.assertEqual(sessions.confirm_exit(self.db, permit["id"]), result)
         self.assertEqual(self.stored_session_state(), ("completed", NOW + 14))
 
+    def test_assigned_spot_must_be_clear_and_fresh_before_issuing_permit(self):
+        os.environ["SMART_PARKING_SENSOR_MAX_AGE_SECONDS"] = "8"
+        self.add_payment()
+        self.set_sensor(2, False)
+        for reading, updated_at, reason in (
+            (True, NOW, "spot_occupied"),
+            (None, NOW, "spot_unknown"),
+            (False, NOW - 8, "spot_unknown"),
+        ):
+            with self.subTest(reading=reading, updated_at=updated_at):
+                self.set_sensor(1, reading, updated_at=updated_at)
+                with self.assertRaises(sessions.ExitConflict) as denied:
+                    sessions.authorize_exit(self.db, "B12ABC")
+                self.assertEqual(denied.exception.reason, reason)
+                self.assertEqual(self.db.execute("SELECT COUNT(*) FROM exit_authorizations").fetchone()[0], 0)
+                self.assertEqual(self.stored_session_state(), ("paid", None))
+        self.set_sensor(1, False, updated_at=NOW - 7)
+        self.assertEqual(sessions.authorize_exit(self.db, "B12ABC")["session_id"], self.session_id)
+
+    def test_pending_permit_rechecks_spot_without_extending_deadline(self):
+        os.environ["SMART_PARKING_SENSOR_MAX_AGE_SECONDS"] = "8"
+        self.add_payment(valid_until=NOW + 1)
+        permit = sessions.authorize_exit(self.db, "B12ABC")
+        self.clock.return_value += 8
+        for reading, updated_at, reason in (
+            (True, NOW + 8, "spot_occupied"),
+            (None, NOW + 8, "spot_unknown"),
+            (False, NOW, "spot_unknown"),
+        ):
+            with self.subTest(reading=reading, updated_at=updated_at):
+                self.set_sensor(1, reading, updated_at=updated_at)
+                with self.assertRaises(sessions.ExitConflict) as denied:
+                    sessions.authorize_exit(self.db, "B12ABC")
+                self.assertEqual(denied.exception.reason, reason)
+                stored, = self.db.execute("SELECT * FROM exit_authorizations").fetchall()
+                self.assertEqual(dict(stored), dict(permit))
+                self.assertEqual(self.stored_session_state(), ("paid", None))
+        self.set_sensor(1, False, updated_at=NOW + 8)
+        self.assertEqual(dict(sessions.authorize_exit(self.db, "B12ABC")), dict(permit))
+
     def test_first_confirmation_at_exact_deadline_leaves_session_allocated(self):
         self.set_sensor(1, 0)
         self.add_payment(valid_until=NOW + 2)
@@ -122,8 +164,8 @@ class ExitAuthorizationTests(unittest.TestCase):
 
     def test_confirm_releases_logical_allocation_without_changing_sensor_readings(self):
         self.add_payment()
-        for spot, reading in ((1, False), (2, True), (3, None)):
-            self.set_sensor(spot, reading)
+        for spot in (1, 2, 3):
+            self.set_sensor(spot, False)
             if spot != 1:
                 session_id = self.insert_session(f"CJ2{spot}ABC", spot)
                 self.add_payment(session_id=session_id)
@@ -133,6 +175,8 @@ class ExitAuthorizationTests(unittest.TestCase):
             return client.get("/api/parking/spots").get_json()["spots"][:3]
 
         permits = [sessions.authorize_exit(self.db, plate) for plate in ("B12ABC", "CJ22ABC", "CJ23ABC")]
+        self.set_sensor(2, True)
+        self.set_sensor(3, None)
         self.assertEqual([spot["status"] for spot in spots()], ["reserved", "occupied", "reserved"])
         for permit in permits:
             sessions.confirm_exit(self.db, permit["id"])
@@ -205,6 +249,7 @@ class ExitAuthorizationTests(unittest.TestCase):
                 "VALUES (9, 'B12ABC', 1, ?, 'paid')", (NOW - 120,),
             )
             old.execute("INSERT INTO payments VALUES (7, 9, 9, ?, ?)", (NOW - 60, NOW + 60))
+            old.execute("UPDATE parking_spots SET is_occupied = 0, updated_at = ? WHERE id = 1", (NOW,))
             database.initialize_database(old_path)
             for value in ("0", "junk"):
                 with patch.dict(os.environ, {"SMART_PARKING_EXIT_TIMEOUT_SECONDS": value}):
