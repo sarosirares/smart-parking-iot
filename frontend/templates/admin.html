@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Admin Dashboard | Smart Parking</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='admin.css') }}">
+    <script defer src="{{ url_for('static', filename='admin.js') }}"></script>
+</head>
+<body>
+    <div class="admin-shell" id="admin-root"
+         data-overview-url="{{ url_for('admin.overview') }}"
+         data-csrf="{{ csrf_token }}">
+        <header class="admin-header">
+            <div>
+                <h1>Smart Parking Admin</h1>
+                <p class="header-subtitle">
+                    Signed in as <strong>{{ user.username }}</strong> ({{ user.email }})
+                    · <span id="sync-status">Connecting…</span>
+                </p>
+            </div>
+            <nav class="header-nav" aria-label="Admin navigation">
+                <a href="{{ url_for('index') }}">Parking Map</a>
+                <a href="{{ url_for('payments.index') }}">Find &amp; Pay</a>
+                <a href="{{ url_for('vehicles.index') }}">My Vehicles</a>
+                <a href="{{ url_for('health') }}">Health JSON</a>
+                <button type="button" id="refresh-now">Refresh</button>
+                <form method="post" action="{{ url_for('auth.logout') }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <button type="submit">Log out</button>
+                </form>
+            </nav>
+        </header>
+
+        <div id="status-banner" class="status-banner" role="status" aria-live="polite"></div>
+
+        <section class="kpi-grid" aria-label="Live summary">
+            <div class="kpi-card">
+                <div class="kpi-label">Available Spots</div>
+                <div class="kpi-value" id="kpi-spots">— / 4</div>
+                <div class="kpi-sub" id="kpi-spots-detail">—</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Active Reservations</div>
+                <div class="kpi-value" id="kpi-reservations">—</div>
+                <div class="kpi-sub" id="kpi-entry-auths">Live entry holds: —</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Active Sessions</div>
+                <div class="kpi-value" id="kpi-sessions">—</div>
+                <div class="kpi-sub" id="kpi-exit-auths">Pending exits: —</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Total Revenue</div>
+                <div class="kpi-value" id="kpi-revenue">— RON</div>
+                <div class="kpi-sub" id="kpi-payments-count">— payments</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Accounts &amp; Fleet</div>
+                <div class="kpi-value" id="kpi-users">—</div>
+                <div class="kpi-sub" id="kpi-vehicles">— active vehicles</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Hardware Worker</div>
+                <div class="kpi-value" id="kpi-hardware">—</div>
+                <div class="kpi-sub" id="kpi-hardware-sub">Mega / Uno status</div>
+            </div>
+        </section>
+
+        <div class="tab-bar" role="tablist" aria-label="Admin sections">
+            <button type="button" class="tab-btn" role="tab" data-tab="spots" aria-selected="true">Spots &amp; Config</button>
+            <button type="button" class="tab-btn" role="tab" data-tab="hardware" aria-selected="false">Hardware &amp; Gates</button>
+            <button type="button" class="tab-btn" role="tab" data-tab="sessions" aria-selected="false">Sessions &amp; Gate Auth</button>
+            <button type="button" class="tab-btn" role="tab" data-tab="reservations" aria-selected="false">Reservations</button>
+            <button type="button" class="tab-btn" role="tab" data-tab="users" aria-selected="false">Users &amp; Vehicles</button>
+        </div>
+
+        <!-- TAB 1: SPOTS & CONFIG -->
+        <section class="tab-panel" data-panel="spots">
+            <div class="panel">
+                <div class="panel-head">
+                    <h2>Parking Bays (P1–P4)</h2>
+                    <span class="muted">Live sensor readings and logical allocations synced from Arduino Mega and SQLite.</span>
+                </div>
+                <div id="spots-grid" class="spots-grid"></div>
+            </div>
+
+            <div class="panel">
+                <div class="panel-head">
+                    <h2>Active System Configuration</h2>
+                    <span class="muted">Loaded from environment variables when Flask started.</span>
+                </div>
+                <dl id="config-list" class="config-list"></dl>
+            </div>
+        </section>
+
+        <!-- TAB 2: HARDWARE & GATES -->
+        <section class="tab-panel" data-panel="hardware" hidden>
+            <div class="panel">
+                <div class="panel-head">
+                    <h2>Raspberry Pi Hardware Worker Telemetry</h2>
+                    <span class="muted" id="hw-updated-label">No telemetry reported yet</span>
+                </div>
+                <div class="hw-grid" id="hw-telemetry"></div>
+
+                <h3>Operator Interlock &amp; Barrier Controls</h3>
+                <p class="muted">
+                    Commands are queued in SQLite and executed by <code>hardware/sync_sensors.py</code> on the serial worker thread.
+                    Keep physical barrier arms disconnected unless clearance is verified.
+                </p>
+                <div class="btn-row">
+                    <button type="button" class="btn-primary" data-hw-cmd="rearm">Rearm Both Lanes</button>
+                    <button type="button" data-hw-cmd="rearm_entry">Rearm Entry</button>
+                    <button type="button" data-hw-cmd="rearm_exit">Rearm Exit</button>
+                    <button type="button" class="btn-warn" data-hw-cmd="barrier_open" data-hw-lane="entry">Open Entry Barrier</button>
+                    <button type="button" data-hw-cmd="barrier_close" data-hw-lane="entry">Close Entry Barrier</button>
+                    <button type="button" class="btn-warn" data-hw-cmd="barrier_open" data-hw-lane="exit">Open Exit Barrier</button>
+                    <button type="button" data-hw-cmd="barrier_close" data-hw-lane="exit">Close Exit Barrier</button>
+                    <button type="button" data-hw-cmd="confirm_passage" data-hw-lane="entry">Confirm Entry Passage</button>
+                    <button type="button" data-hw-cmd="confirm_passage" data-hw-lane="exit">Confirm Exit Passage</button>
+                </div>
+            </div>
+
+            <div class="panel">
+                <h2>Hardware Command Queue</h2>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>ID</th>
+                                <th>Command</th>
+                                <th>Payload</th>
+                                <th>By</th>
+                                <th>Status</th>
+                                <th>Result</th>
+                                <th>Time</th>
+                            </tr>
+                        </thead>
+                        <tbody id="hw-commands-body"></tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- TAB 3: SESSIONS & GATE AUTHORIZATIONS -->
+        <section class="tab-panel" data-panel="sessions" hidden>
+            <div class="panel">
+                <h2>Active &amp; Paid Parking Sessions</h2>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>ID</th>
+                                <th>Plate</th>
+                                <th>Spot</th>
+                                <th>Driver</th>
+                                <th>Duration</th>
+                                <th>Payment</th>
+                                <th>Amount Due</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="active-sessions-body"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="panel-grid">
+                <div class="panel">
+                    <h2>Entry Authorizations</h2>
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Plate</th>
+                                    <th>Spot</th>
+                                    <th>State</th>
+                                    <th>Session</th>
+                                    <th>Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody id="entry-auths-body"></tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div class="panel">
+                    <h2>Exit Authorizations</h2>
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Plate</th>
+                                    <th>Spot</th>
+                                    <th>Status</th>
+                                    <th>Session</th>
+                                    <th>Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody id="exit-auths-body"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <div class="panel">
+                <h2>Completed Parking Sessions</h2>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>ID</th>
+                                <th>Plate</th>
+                                <th>Spot</th>
+                                <th>Driver</th>
+                                <th>Entered</th>
+                                <th>Exited</th>
+                                <th>Duration</th>
+                                <th>Total Paid</th>
+                            </tr>
+                        </thead>
+                        <tbody id="completed-sessions-body"></tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- TAB 4: RESERVATIONS -->
+        <section class="tab-panel" data-panel="reservations" hidden>
+            <div class="panel">
+                <div class="panel-head">
+                    <h2>Create Reservation on Behalf of User</h2>
+                    <button type="button" id="expire-reservations-btn">Expire Overdue Now</button>
+                </div>
+                <form id="admin-reservation-form" class="inline-form">
+                    <label class="field">
+                        User
+                        <select name="user_id" id="res-user-select" required></select>
+                    </label>
+                    <label class="field">
+                        Spot
+                        <select name="spot_number" required>
+                            <option value="P1">P1</option>
+                            <option value="P2">P2</option>
+                            <option value="P3">P3</option>
+                            <option value="P4">P4</option>
+                        </select>
+                    </label>
+                    <label class="field">
+                        Saved vehicle (optional)
+                        <select name="vehicle_id" id="res-vehicle-select">
+                            <option value="">Use plate field</option>
+                        </select>
+                    </label>
+                    <label class="field">
+                        Or license plate
+                        <input name="license_plate" placeholder="CJ12ABC">
+                    </label>
+                    <label class="field">
+                        Window (sec, optional)
+                        <input name="arrival_window_seconds" type="number" min="1" placeholder="Default">
+                    </label>
+                    <button type="submit" class="btn-primary">Reserve Spot</button>
+                </form>
+            </div>
+
+            <div class="panel">
+                <h2>All Reservations</h2>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>ID</th>
+                                <th>User</th>
+                                <th>Spot</th>
+                                <th>Plate</th>
+                                <th>Status</th>
+                                <th>Created</th>
+                                <th>Expires</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="reservations-body"></tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- TAB 5: USERS & VEHICLES -->
+        <section class="tab-panel" data-panel="users" hidden>
+            <div class="panel-grid">
+                <div class="panel">
+                    <h2>Create User Account</h2>
+                    <form id="create-user-form" class="inline-form">
+                        <label class="field">
+                            Username
+                            <input name="username" minlength="3" maxlength="32" required>
+                        </label>
+                        <label class="field">
+                            Email
+                            <input name="email" type="email" maxlength="254" required>
+                        </label>
+                        <label class="field">
+                            Password (15+ chars)
+                            <input name="password" type="password" minlength="15" maxlength="128" required>
+                        </label>
+                        <button type="submit" class="btn-primary">Create Account</button>
+                    </form>
+                </div>
+
+                <div class="panel">
+                    <h2>Add or Reactivate Vehicle</h2>
+                    <form id="add-vehicle-form" class="inline-form">
+                        <label class="field">
+                            User
+                            <select name="user_id" id="veh-user-select" required></select>
+                        </label>
+                        <label class="field">
+                            License plate
+                            <input name="license_plate" placeholder="CJ12ABC" required>
+                        </label>
+                        <button type="submit" class="btn-primary">Save Vehicle</button>
+                    </form>
+                </div>
+            </div>
+
+            <div class="panel">
+                <h2>Accounts</h2>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>ID</th>
+                                <th>Username</th>
+                                <th>Email</th>
+                                <th>Role</th>
+                                <th>Vehicles</th>
+                                <th>Active Res.</th>
+                                <th>Active Sess.</th>
+                                <th>Created</th>
+                            </tr>
+                        </thead>
+                        <tbody id="users-body"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="panel">
+                <h2>Registered Vehicles</h2>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>ID</th>
+                                <th>Owner</th>
+                                <th>Plate</th>
+                                <th>State</th>
+                                <th>Added</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="vehicles-body"></tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+    </div>
+</body>
+</html>

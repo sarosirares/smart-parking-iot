@@ -20,6 +20,9 @@
             {% if user %}
             <nav class="account" aria-label="Account">
                 <span>Signed in as {{ user.username }}</span>
+                {% if user.role == 'admin' %}
+                <a href="{{ url_for('admin.dashboard') }}">Admin</a>
+                {% endif %}
                 <a href="{{ url_for('vehicles.index') }}">My vehicles</a>
                 <form method="post" action="{{ url_for('auth.logout') }}">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

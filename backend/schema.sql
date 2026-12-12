@@ -414,6 +414,46 @@ CREATE TABLE IF NOT EXISTS exit_authorizations (
 CREATE UNIQUE INDEX IF NOT EXISTS one_pending_exit_per_session
     ON exit_authorizations(session_id) WHERE status = 'pending';
 
+CREATE TABLE IF NOT EXISTS hardware_status (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    worker_online INTEGER NOT NULL DEFAULT 0 CHECK (worker_online IN (0, 1)),
+    supervised INTEGER NOT NULL DEFAULT 0 CHECK (supervised IN (0, 1)),
+    armed INTEGER NOT NULL DEFAULT 0 CHECK (armed IN (0, 1)),
+    mega_connected INTEGER NOT NULL DEFAULT 0 CHECK (mega_connected IN (0, 1)),
+    uno_connected INTEGER NOT NULL DEFAULT 0 CHECK (uno_connected IN (0, 1)),
+    entry_sensor INTEGER CHECK (entry_sensor IS NULL OR entry_sensor IN (0, 1)),
+    entry_phase TEXT NOT NULL DEFAULT 'idle',
+    entry_fault TEXT,
+    exit_sensor INTEGER CHECK (exit_sensor IS NULL OR exit_sensor IN (0, 1)),
+    exit_phase TEXT NOT NULL DEFAULT 'idle',
+    exit_fault TEXT,
+    last_event TEXT,
+    updated_at INTEGER NOT NULL CHECK (typeof(updated_at) = 'integer')
+);
+
+CREATE TABLE IF NOT EXISTS hardware_commands (
+    id INTEGER PRIMARY KEY,
+    command TEXT NOT NULL CHECK (
+        command IN (
+            'rearm', 'rearm_entry', 'rearm_exit',
+            'barrier_open', 'barrier_close',
+            'lcd_message', 'submit_plate', 'confirm_passage'
+        )
+    ),
+    payload TEXT,
+    requested_by INTEGER REFERENCES users(id) ON UPDATE RESTRICT ON DELETE SET NULL,
+    created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer'),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'executed', 'failed', 'expired')),
+    result_message TEXT,
+    processed_at INTEGER CHECK (
+        (status = 'pending' AND processed_at IS NULL)
+        OR (status IN ('executed', 'failed', 'expired') AND typeof(processed_at) = 'integer' AND processed_at >= created_at)
+    )
+);
+
+CREATE INDEX IF NOT EXISTS pending_hardware_commands
+    ON hardware_commands(id) WHERE status = 'pending';
+
 INSERT INTO parking_spots (spot_number)
 VALUES ('P1'), ('P2'), ('P3'), ('P4')
 ON CONFLICT (spot_number) DO NOTHING;
