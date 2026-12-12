@@ -225,13 +225,23 @@ def authorize_exit(connection, raw_plate):
         ).fetchone()
         # A permit already issued while payment was valid remains usable for
         # its full lifetime. A retry never changes the original deadline.
-        if pending is not None and pending["issued_at"] <= now < pending["expires_at"]:
-            return pending
+        reuse_pending = pending is not None and pending["issued_at"] <= now < pending["expires_at"]
+        if not reuse_pending:
+            payment = payments.latest_payment(connection, session["id"])
+            if session["status"] != "paid" or not payments.payment_is_valid(payment, now):
+                reason = "extra_fee" if payment is not None and payment["valid_until"] <= now else "payment_required"
+                raise ExitConflict("The latest payment must be valid to authorize exit.", reason=reason)
 
-        payment = payments.latest_payment(connection, session["id"])
-        if session["status"] != "paid" or not payments.payment_is_valid(payment, now):
-            reason = "extra_fee" if payment is not None and payment["valid_until"] <= now else "payment_required"
-            raise ExitConflict("The latest payment must be valid to authorize exit.", reason=reason)
+        spot = connection.execute(
+            "SELECT is_occupied, updated_at FROM parking_spots WHERE id = ?", (session["spot_id"],)
+        ).fetchone()
+        reading = database.current_sensor_reading(spot, database.sensor_cutoff(now)) if spot is not None else None
+        if reading is None:
+            raise ExitConflict("The assigned spot's sensor reading is unknown or stale.", reason="spot_unknown")
+        if reading:
+            raise ExitConflict("The assigned parking spot is still occupied.", reason="spot_occupied")
+        if reuse_pending:
+            return pending
 
         if pending is not None:
             if now < pending["issued_at"]:

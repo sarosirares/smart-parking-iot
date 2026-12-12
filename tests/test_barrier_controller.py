@@ -450,6 +450,19 @@ class BarrierTests(unittest.TestCase):
         monitor.readings = {"entry": False, "exit": True}
         bench.on_lane("exit", True)
         self.assertEqual(requests[-1].lane, "exit")
+        notifications = []
+        bench.notify = lambda *event: notifications.append(event)
+        publish_readings(self.db, {"P1": True})
+        recognizer.results.put((requests[-1], "B12ABC"))
+        bench.cycle()
+        self.assertIn(("spot_occupied", "exit", "B12ABC"), notifications)
+        self.assertEqual(commands, [])
+
+        publish_readings(self.db, {"P1": False})
+        monitor.readings["exit"] = False
+        bench.on_lane("exit", False)
+        monitor.readings["exit"] = True
+        bench.on_lane("exit", True)
         recognizer.results.put((requests[-1], "B12ABC"))
         bench.cycle()
         self.assertEqual(commands, [(1, "OPEN", 90)])

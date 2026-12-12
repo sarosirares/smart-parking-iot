@@ -43,6 +43,22 @@ Enable supervised barrier operation only with both barrier arms disconnected unt
 
 A disconnected Uno is retried independently and receives the latest LED states when it reconnects. The Uno turns its LEDs off after five seconds without a valid command.
 
+## Admin Dashboard
+
+Administrators can sign in and open `/admin` (linked from the top bar for `admin` accounts) to monitor and control all parking operations: live spot status and manual sensor overrides, users and roles, vehicles, reservations, entry/exit authorizations, active/guest sessions, simulated payments/waivers, manual session reconciliation, and live Raspberry Pi hardware worker controls (telemetry, lane rearm, barrier commands, plate submission, passage confirmation, and 16×2 LCD messages).
+
+Upgrade an existing database to add the hardware bridge tables with `python -m backend.database`.
+
+Create or promote an administrator account via the CLI:
+
+```bash
+python -m backend.admin create --username admin --email admin@example.com
+python -m backend.admin promote user@example.com
+python -m backend.admin list
+```
+
+Alternatively, set `SMART_PARKING_BOOTSTRAP_ADMIN=admin@example.com` (and optionally `SMART_PARKING_BOOTSTRAP_ADMIN_PASSWORD` and `SMART_PARKING_BOOTSTRAP_ADMIN_USERNAME`) in the Flask environment to automatically promote or create an admin account on startup.
+
 ## Optional camera diagnostic
 
 With the hardware worker stopped so the camera is free, run `python -m uvicorn camera.stream:app` in an environment with Picamera2, FastALPR, OpenCV, FastAPI, and Uvicorn. The diagnostic serves `/video` and `/status`.

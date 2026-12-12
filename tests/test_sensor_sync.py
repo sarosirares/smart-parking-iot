@@ -65,6 +65,8 @@ class SerialMonitorTests(unittest.TestCase):
             (("parking_full", "entry", "CJ123ABC"), "ENTRY CJ123ABC|Parking full"),
             (("payment_required", "exit", "CJ123ABC"), "EXIT CJ123ABC|Payment required"),
             (("extra_fee", "exit", "CJ123ABC"), "EXIT CJ123ABC|Extra fee due"),
+            (("spot_occupied", "exit", "CJ123ABC"), "EXIT CJ123ABC|Spot occupied"),
+            (("spot_unknown", "exit", "CJ123ABC"), "EXIT CJ123ABC|Spot unknown"),
             (("no_session", "exit", "CJ123ABC"), "EXIT CJ123ABC|No session"),
             (("timeout", "exit"), "EXIT|Scan timed out"),
             (("ambiguous", None), "ENTRY / EXIT|One lane at time"),
