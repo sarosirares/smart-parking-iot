@@ -95,7 +95,8 @@ class BarrierTests(unittest.TestCase):
                     bench.attach(monitor)
                     monitor.refresh_lanes()
                 bench.cycle()
-                self.assertFalse(bench.armed)
+                self.assertEqual(bench.armed, fault == "unknown")
+                self.assertEqual(bench.controller.lanes["entry"].phase, "fault")
                 self.assertIsNone(parking_sessions.find_unfinished_session(self.db, "CJ12ABC"))
         self.assertEqual(self.commands, [(0, "OPEN", 90)] * 2)
 
@@ -110,7 +111,8 @@ class BarrierTests(unittest.TestCase):
 
             monitor.refresh_lanes = refresh
             bench.cycle()
-        self.assertFalse(bench.armed)
+        self.assertTrue(bench.armed)
+        self.assertEqual(bench.controller.lanes["entry"].phase, "fault")
         self.assertIsNone(parking_sessions.find_unfinished_session(self.db, "CJ12ABC"))
         self.assertEqual(self.commands, [(0, "OPEN", 90)])
 
@@ -242,7 +244,7 @@ class BarrierTests(unittest.TestCase):
         self.assertEqual(commands, [(0, "OPEN", 90)])
         self.assertIsNone(parking_sessions.find_unfinished_session(self.db, "CJ12ABC"))
 
-    def test_bench_unknown_or_stale_lane_disarms_without_actuating(self):
+    def test_unknown_faults_one_lane_but_stale_snapshot_disarms_both(self):
         for unknown in (True, False):
             with self.subTest(unknown=unknown):
                 bench = BarrierBench(self.db, Queue(), max_age=8)
@@ -253,8 +255,44 @@ class BarrierTests(unittest.TestCase):
                 else:
                     self.clock.return_value += 8
                 bench.cycle()
-                self.assertFalse(bench.armed)
-                self.assertIsNone(bench.snapshot_at)
+                self.assertEqual(bench.armed, unknown)
+                self.assertEqual(bench.snapshot_at is None, not unknown)
+                self.assertEqual(bench.controller.lanes["exit"].phase, "fault")
+                self.assertEqual(bench.controller.lanes["entry"].phase, "idle" if unknown else "fault")
+
+    def test_unknown_entry_does_not_interrupt_authorized_exit(self):
+        bench, _, readings = self.open_auto_attempt("exit")
+        readings["entry"] = None
+        deadline = bench.controller.lanes["exit"].permit["expires_at"]
+        self.clock.return_value += 3
+        bench.cycle()
+        self.assertEqual(bench.controller.lanes["entry"].phase, "fault")
+        self.assertEqual(bench.controller.lanes["exit"].phase, "confirmed")
+        self.assertEqual(bench.controller.lanes["exit"].permit["expires_at"], deadline)
+        with self.assertRaisesRegex(ValueError, "entry lane clear"):
+            bench._operate(["rearm", "entry"])
+        bench.cycle()
+        self.assertEqual(self.commands, [(1, "OPEN", 90), (1, "CLOSE", 0)])
+
+    def test_unknown_exit_and_lane_rearm_preserve_pending_entry(self):
+        bench, _, readings = self.open_auto_attempt("entry")
+        permit = bench.controller.lanes["entry"].permit
+        readings["exit"] = None
+        bench.on_lane("exit", None)
+        with self.assertRaisesRegex(ValueError, "unknown"):
+            bench._operate(["passed", "exit"])
+        readings["exit"] = False
+        bench.on_lane("exit", False)
+        bench._operate(["rearm", "exit"])
+        self.assertIs(bench.controller.lanes["entry"].permit, permit)
+        self.assertEqual(bench.controller.lanes["exit"].phase, "idle")
+        # A later unknown exit snapshot still permits the other lane to close.
+        readings["exit"] = None
+        self.clock.return_value += 3
+        bench.cycle()
+        bench.cycle()
+        self.assertEqual(bench.controller.lanes["exit"].phase, "fault")
+        self.assertEqual(self.commands, [(0, "OPEN", 90), (0, "CLOSE", 0)])
 
     def test_alpr_result_requires_current_detection_after_clear_timeout_and_reconnect(self):
         requests, commands = [], []

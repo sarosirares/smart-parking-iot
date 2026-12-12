@@ -34,6 +34,10 @@ class LaneState:
     fault_reason: str | None = None
 
 
+class LaneCommandBlocked(ValueError):
+    """Local lane checks blocked a command without losing the serial link."""
+
+
 class BarrierController:
     """Track a single permit per lane; confirmation is an explicit test input."""
 
@@ -55,8 +59,14 @@ class BarrierController:
         if state.phase == "idle" and detected:
             state.phase = "waiting"
             state.detected_at = time.monotonic()
-        elif state.phase == "waiting" and not detected:
+        elif state.phase == "waiting" and detected is False:
             state.phase = "idle"
+
+    def fault_lane(self, lane, reason):
+        state = self.lanes[lane]
+        state.phase = "fault"
+        state.fault_reason = reason
+        state.clear_since = None
 
     def link_lost(self, reason="Serial link lost"):
         """Inhibit commands after reset or communication loss."""
@@ -117,6 +127,8 @@ class BarrierController:
             if state.phase == "confirmed" and self._stably_clear(state):
                 try:
                     self.command(LANES[lane][0], "CLOSE", 0)
+                except LaneCommandBlocked:
+                    continue
                 except OSError as error:
                     self.link_lost(str(error))
                     raise
@@ -200,7 +212,11 @@ class BarrierBench:
         if lane == self.recognition_lane and detected is not True:
             self._cancel_recognition()
         if detected is None and self.armed:
-            self.link_lost(f"{lane} lane reading became unknown")
+            state = self.controller.lanes[lane]
+            if state.phase != "fault":
+                reason = f"{lane} lane reading became unknown"
+                self.controller.fault_lane(lane, reason)
+                print(f"Lane inhibited: {reason}", flush=True)
         self.controller.on_lane(lane, detected)
 
     def on_snapshot(self, readings):
@@ -211,29 +227,40 @@ class BarrierBench:
     def _fresh(self):
         return self.snapshot_at is not None and time.monotonic() - self.snapshot_at < self.max_age
 
-    def _rearm(self):
-        if self.armed:
-            raise ValueError("Already armed")
-        if not self._fresh() or any(state.detected is not False for state in self.controller.lanes.values()):
-            raise ValueError("Re-arm requires a fresh snapshot with both lanes clear")
+    def _rearm(self, lane=None):
+        if lane is not None:
+            if not self.armed:
+                raise ValueError("Serial interlock is disarmed. Use global rearm first.")
+            if self.controller.lanes[lane].phase != "fault":
+                raise ValueError(f"{lane} lane is not faulted")
+        elif self.armed:
+            raise ValueError("Already armed. Use rearm entry or rearm exit for a faulted lane.")
+        states = self.controller.lanes.values() if lane is None else (self.controller.lanes[lane],)
+        clear_condition = "both lanes clear" if lane is None else f"{lane} lane clear"
+        if not self._fresh() or any(state.detected is not False for state in states):
+            raise ValueError(f"Re-arm requires a fresh snapshot with {clear_condition}")
         self.monitor.refresh_lanes()
-        if any(state.detected is not False for state in self.controller.lanes.values()):
-            raise ValueError("Both lanes must be clear before re-arming")
-        for state in self.controller.lanes.values():
+        if any(state.detected is not False for state in states):
+            raise ValueError(f"Re-arm requires {clear_condition}")
+        for state in states:
             state.phase = "idle"
             state.permit = state.fault_reason = state.clear_since = None
         self.armed = True
-        print("Armed for fresh lane detections.", flush=True)
+        print(f"{lane or 'Both lanes'} armed for fresh lane detections.", flush=True)
 
     def _command(self, barrier_id, action, angle):
         self.monitor.refresh_lanes()
         lane = "entry" if barrier_id == 0 else "exit"
         state = self.controller.lanes[lane]
         allowed = state.detected is True if action == "OPEN" else self.controller._stably_clear(state)
-        if (not self.armed or not self._fresh() or not allowed or self.monitor.stop.is_set()
+        if not self.armed or not self._fresh() or self.monitor.stop.is_set():
+            raise OSError("Serial interlock does not permit barrier commands")
+        if (state.phase == "fault" or not allowed
                 or (action == "OPEN" and time.time() >= state.permit["expires_at"])):
-            self.link_lost(f"{lane} {action} blocked by lane or permit state")
-            raise ValueError(f"{lane} {action} blocked; inspect both barriers before re-arming")
+            reason = state.fault_reason or f"{lane} {action} blocked by lane or permit state"
+            self.controller.fault_lane(lane, reason)
+            print(f"Lane inhibited: {reason}", flush=True)
+            raise LaneCommandBlocked(f"{lane} {action} blocked; inspect the lane before re-arming")
         self.monitor.command_barrier(barrier_id, action, angle)
 
     def cycle(self):
@@ -253,13 +280,6 @@ class BarrierBench:
                 self._recognize()
         except ValueError as error:
             print(error, flush=True)
-        finally:
-            if self.armed:
-                fault = next((state.fault_reason for state in self.controller.lanes.values()
-                              if state.phase == "fault"), None)
-                if fault:
-                    self.link_lost(fault)
-                    print(f"Disarmed: {fault}", flush=True)
 
     def _confirm_clear_lanes(self):
         for lane, state in self.controller.lanes.items():
@@ -268,7 +288,9 @@ class BarrierBench:
             if state.phase != "open" or not self.controller._stably_clear(state):
                 continue
             self.monitor.refresh_lanes()
-            if self.armed and self._fresh() and not self.monitor.stop.is_set() and self.controller._stably_clear(state):
+            self.controller._expire(state)
+            if (self.armed and self._fresh() and not self.monitor.stop.is_set()
+                    and state.phase == "open" and self.controller._stably_clear(state)):
                 # This is inferred passage for the supervised prototype.
                 result = self.controller.confirm_passage(lane)
                 print(f"{lane}: prototype passage assumed from sustained clearance: {result}", flush=True)
@@ -307,8 +329,8 @@ class BarrierBench:
             for lane, state in self.controller.lanes.items():
                 print(f"{lane}: sensor={state.detected}; {self.controller.describe(lane)}", flush=True)
             return
-        if args == ["rearm"]:
-            self._rearm()
+        if args == ["rearm"] or (len(args) == 2 and args[0] == "rearm" and args[1] in LANES):
+            self._rearm(args[1] if len(args) == 2 else None)
             return
         if not self.armed:
             raise ValueError("Disarmed. Inspect both barriers before explicit re-arm.")
@@ -318,7 +340,7 @@ class BarrierBench:
             self.monitor.refresh_lanes()
             print("Confirmed:", self.controller.confirm_passage(args[1]), flush=True)
         else:
-            raise ValueError("Commands: status, rearm, plate LANE PLATE, passed LANE, quit")
+            raise ValueError("Commands: status, rearm [LANE], plate LANE PLATE, passed LANE, quit")
 
 
 class SimulatedSerial:
