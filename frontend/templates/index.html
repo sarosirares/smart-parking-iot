@@ -58,7 +58,7 @@
                 <path class="bicycle-lane" d="M444 132 L498 241 H816 V350 H498 L444 241 Z"/>
                 <path class="markings" d="M498 296 H816 M498 455 H816"/>
 
-                {% for spot, x in [('P1', 32), ('P2', 136), ('P3', 240), ('P4', 344)] %}
+                {% for spot, x in [('P4', 32), ('P3', 136), ('P2', 240), ('P1', 344)] %}
                 <g class="spot" data-spot="{{ spot }}" data-status="unknown"
                    transform="translate({{ x }} 29)" role="button" tabindex="0"
                    aria-label="{{ spot }}, unknown" aria-haspopup="dialog">
@@ -89,19 +89,23 @@
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="spot_number">
                 <fieldset>
-                    <legend>Choose a saved vehicle or enter a plate</legend>
-                    <label>Saved vehicle
-                        <select name="vehicle_id">
+                    <legend>Vehicle</legend>
+                    <div class="vehicle-modes">
+                        <label><input type="radio" name="vehicle_mode" value="saved" {% if saved_vehicles %}checked{% else %}disabled{% endif %}> Saved vehicle</label>
+                        <label><input type="radio" name="vehicle_mode" value="manual" {% if not saved_vehicles %}checked{% endif %}> Enter a plate</label>
+                    </div>
+                    <label {% if not saved_vehicles %}hidden{% endif %}>Saved vehicle
+                        <select name="vehicle_id" {% if saved_vehicles %}required{% else %}disabled{% endif %}>
                             <option value="">Select a vehicle</option>
                             {% for vehicle in saved_vehicles %}
                             <option value="{{ vehicle.id }}">{{ vehicle.license_plate }}</option>
                             {% endfor %}
                         </select>
                     </label>
-                    <label>License plate
-                        <input name="license_plate" placeholder="CJ12ABC">
+                    <label {% if saved_vehicles %}hidden{% endif %}>License plate
+                        <input name="license_plate" placeholder="CJ12ABC" {% if saved_vehicles %}disabled{% else %}required{% endif %}>
                     </label>
-                    <button type="submit">Reserve spot</button>
+                    <button type="submit" class="primary">Reserve spot</button>
                 </fieldset>
             </form>
             {% endif %}

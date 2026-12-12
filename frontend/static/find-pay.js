@@ -63,7 +63,7 @@ function render(data, measuredAt) {
     current = {...data, measuredAt};
     document.querySelector("#payment-plate").textContent = data.license_plate;
     document.querySelector("#payment-summary").textContent =
-        `${summaries[data.payment_state]} · Amount due: ${(data.amount_due_bani / 100).toFixed(2)} RON`;
+        `${summaries[data.payment_state]}\nAmount due: ${(data.amount_due_bani / 100).toFixed(2)} RON`;
     payment.elements.license_plate.value = data.license_plate;
     payment.elements.quote.value = data.quote || "";
     payment.hidden = !data.quote;

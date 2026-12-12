@@ -42,6 +42,11 @@ function selectBay(bay) {
     selectedSpot = bay.dataset.spot;
     spotFeedback.textContent = "";
     reservationForm?.reset();
+    if (reservationForm) {
+        reservationForm.elements.vehicle_mode.value =
+            reservationForm.elements.vehicle_id.options.length > 1 ? "saved" : "manual";
+        syncVehicleMode();
+    }
     syncSelection();
     spotDialog.showModal();
 }
@@ -76,16 +81,19 @@ for (const bay of bays) {
 
 function renderSpots(spots, connected) {
     online = connected;
-    const statuses = new Map(spots.map(({spot_number, status}) => [spot_number, status]));
+    const readings = new Map(spots.map(spot => [spot.spot_number, spot]));
     let available = 0;
+    let known = 0;
     for (const bay of bays) {
         const spot = bay.dataset.spot;
-        const status = statuses.get(spot);
+        const reading = readings.get(spot);
+        const status = reading?.status;
         if (!online) {
             bay.setAttribute("aria-label", `${spot}, status unavailable`);
             continue;
         }
         const label = labels.get(status) || "Unknown";
+        if (typeof reading?.is_occupied === "boolean") known += 1;
         bay.dataset.status = labels.has(status) ? status : "unknown";
         if (status === "available") available += 1;
         bay.setAttribute("aria-label", `${spot}, ${label.toLowerCase()}`);
@@ -96,7 +104,10 @@ function renderSpots(spots, connected) {
     map.classList.toggle("disconnected", !online);
     const availability = `${online ? available : "—"} / ${bays.length} available`;
     if (counter.textContent !== availability) counter.textContent = availability;
-    showMessage(online ? "Connected" : "Disconnected");
+    if (!online) showMessage("Disconnected");
+    else if (known === bays.length) showMessage("Sensors online");
+    else if (known) showMessage("Limited availability");
+    else showMessage("Hardware unavailable");
     syncSelection();
 }
 
@@ -155,6 +166,20 @@ function updateVehicles(vehicles) {
         select.add(new Option(vehicle.license_plate, vehicle.id));
     }
     if (vehicles.some(vehicle => String(vehicle.id) === selected)) select.value = selected;
+    syncVehicleMode();
+}
+
+function syncVehicleMode() {
+    const {vehicle_mode: mode, vehicle_id: saved, license_plate: manual} = reservationForm.elements;
+    const hasSaved = saved.options.length > 1;
+    mode[0].disabled = !hasSaved;
+    if (!hasSaved || !mode.value) mode.value = "manual";
+    for (const [field, enabled] of [[saved, mode.value === "saved"], [manual, mode.value === "manual"]]) {
+        field.closest("label").hidden = !enabled;
+        field.disabled = !enabled;
+        field.required = enabled;
+        if (!enabled) field.value = "";
+    }
 }
 
 function renderVehicles(data) {
@@ -181,7 +206,10 @@ function renderVehicles(data) {
             const item = document.createElement("li");
             const status = archived ? "Archived" : sessions.some(session => session.exit_time === null) ? "Parking"
                 : reservations.some(reservation => reservation.status === "active") ? "Reserved" : "No current allocation";
-            item.textContent = `${vehicle.license_plate} · ${status}`;
+            const plate = document.createElement("strong");
+            plate.className = "record-plate";
+            plate.textContent = vehicle.license_plate;
+            item.append(plate, status);
             if (!archived) {
                 const button = document.createElement("button");
                 button.type = "button";
@@ -197,10 +225,10 @@ function renderVehicles(data) {
             for (const session of sessions) {
                 const visit = document.createElement("li");
                 const entry = new Date(session.entry_time * 1000).toLocaleString("en-GB");
-                visit.textContent = `${session.spot_number} · Entered ${entry}`;
+                visit.textContent = `${session.spot_number} — Entered ${entry}`;
                 if (session.exit_time !== null) {
                     const exit = new Date(session.exit_time * 1000).toLocaleString("en-GB");
-                    visit.append(` · Exited ${exit}`);
+                    visit.append(document.createElement("br"), `Exited ${exit}`);
                 }
                 history.append(visit);
             }
@@ -224,7 +252,10 @@ function renderReservations(reservations) {
     historyList.replaceChildren();
     for (const reservation of reservations) {
         const item = document.createElement("li");
-        item.textContent = `${reservation.spot_number} · ${reservation.license_plate} · `;
+        const plate = document.createElement("strong");
+        plate.className = "record-plate";
+        plate.textContent = reservation.license_plate;
+        item.append(plate, reservation.spot_number);
         if (reservation.status === "active") {
             const countdown = document.createElement("time");
             countdown.dataset.expires = reservation.expires_at;
@@ -239,7 +270,7 @@ function renderReservations(reservations) {
         } else {
             const status = reservation.status[0].toUpperCase() + reservation.status.slice(1);
             const created = new Date(reservation.created_at * 1000).toLocaleString("en-GB");
-            item.append(`${status} · ${created}`);
+            item.append(` — ${status}`, document.createElement("br"), created);
             historyList.append(item);
         }
     }
@@ -263,21 +294,27 @@ function renderParkingSessions(sessions, now) {
     for (const session of sessions) {
         const item = document.createElement("li");
         const entry = new Date(session.entry_time * 1000).toLocaleString("en-GB");
-        item.textContent = `${session.license_plate} · ${session.spot_number} · Entered ${entry}`;
+        const plate = document.createElement("strong");
+        plate.className = "record-plate";
+        plate.textContent = session.license_plate;
+        item.append(plate, `${session.spot_number} — Entered ${entry}`);
         const details = document.createElement("span");
         details.className = "parking-session-details";
-        item.append(details);
+        const price = document.createElement("strong");
+        price.className = "record-price";
+        item.append(details, price);
         if (session.payment_state === "completed") {
             const exit = new Date(session.exit_time * 1000).toLocaleString("en-GB");
-            details.textContent = `Exited ${exit} · Parked for ${formatDuration(session.elapsed_seconds)}`
-                + ` · Total paid: ${(session.total_paid_bani / 100).toFixed(2)} RON`;
+            details.textContent = `Exited ${exit}\nParked for ${formatDuration(session.elapsed_seconds)}`;
+            price.textContent = `Total paid: ${(session.total_paid_bani / 100).toFixed(2)} RON`;
             completedSessions.append(item);
             continue;
         }
         const status = {
             unpaid: "Unpaid", paid_valid: "Paid", additional_due: "Additional payment due",
         }[session.payment_state];
-        details.textContent = `${status} · Amount due: ${(session.amount_due_bani / 100).toFixed(2)} RON`;
+        details.textContent = status;
+        price.textContent = `Amount due: ${(session.amount_due_bani / 100).toFixed(2)} RON`;
         const timers = document.createElement("span");
         timers.className = "parking-session-details";
         timers.dataset.entry = session.entry_time;
@@ -288,6 +325,7 @@ function renderParkingSessions(sessions, now) {
         if (session.quote) {
             const button = document.createElement("button");
             button.type = "button";
+            button.className = "primary";
             button.textContent = "Simulate payment";
             button.dataset.paySession = session.id;
             button.dataset.quote = session.quote;
@@ -329,7 +367,7 @@ function updateCountdowns() {
         timer.textContent = `Parked for ${formatDuration(elapsed)}`;
         if (timer.dataset.exitDeadline) {
             const remaining = Math.max(0, Math.ceil(Number(timer.dataset.exitDeadline) - now));
-            timer.textContent += remaining ? ` · Time to leave: ${formatDuration(remaining)}` : " · Exit window expired";
+            timer.textContent += remaining ? `\nTime to leave: ${formatDuration(remaining)}` : "\nExit window expired";
             if (!remaining && !timer.dataset.checked && !mutationPending) {
                 timer.dataset.checked = "true";
                 deadlineReached = true;
@@ -412,9 +450,9 @@ async function submitMutation(url, body, action, feedback) {
 }
 
 if (reservationForm) {
-    const {vehicle_id: vehicleSelect, license_plate: plateInput} = reservationForm.elements;
-    vehicleSelect.addEventListener("change", () => { if (vehicleSelect.value) plateInput.value = ""; });
-    plateInput.addEventListener("input", () => { if (plateInput.value.trim()) vehicleSelect.value = ""; });
+    for (const mode of reservationForm.elements.vehicle_mode) {
+        mode.addEventListener("change", syncVehicleMode);
+    }
     reservationForm.addEventListener("submit", (event) => {
         event.preventDefault();
         if (!reservationForm.hidden && online) submitMutation(reservationForm.action, new FormData(reservationForm), "reserve", spotFeedback);
