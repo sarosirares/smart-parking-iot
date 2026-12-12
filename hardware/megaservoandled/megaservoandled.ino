@@ -27,19 +27,8 @@ const SpotPins SPOTS[4] = {
 // --- 16x2 Parallel LCD (RS, E, D4, D5, D6, D7) ---
 LiquidCrystal lcd(44, 45, 46, 47, 48, 49);
 
-// --- Entry Break-Beam Configuration ---
-const uint8_t BEAM_PIN = 2;
-const uint8_t IR_EMITTER_PIN = 11;
-const unsigned long DEBOUNCE_MS = 150;
-
-bool lastRawBeam = false;
-bool beamBroken = false;
-bool beamKnown = false;
-bool exitKnown = false;
-bool exitCandidate = false;
-unsigned long lastDebounceTime = 0;
-
-// --- Ultrasonic Configuration (Exit + 4 Spots) ---
+// --- Ultrasonic Configuration (Exit + 4 Spots + Entry) ---
+const int ENTRY_THRESHOLD_CM = 10;
 const int EXIT_THRESHOLD_CM = 10;   // Car detected if closer than 10 cm
 const int SPOT_THRESHOLD_CM = 10;   // Car parked if closer than 10 cm
 const int HYSTERESIS_CM     = 3;    // Must clear beyond threshold + 3 cm to reset
@@ -52,20 +41,29 @@ struct UltrasonicSensor {
   uint8_t trigPin;
   uint8_t echoPin;
   int thresholdCm;
-  bool isExit;
-  int spotId;          // 0-3 for spots, -1 for exit
+  int spotId;          // 0-3 for spots, -1 for a lane
   bool occupied;
   uint8_t streak;
 };
 
-UltrasonicSensor usSensors[5] = {
-  {34, 35, EXIT_THRESHOLD_CM, true,  -1, false, 0},  // Exit
-  {36, 37, SPOT_THRESHOLD_CM, false,  0, false, 0},  // Spot 0
-  {38, 39, SPOT_THRESHOLD_CM, false,  1, false, 0},  // Spot 1
-  {40, 41, SPOT_THRESHOLD_CM, false,  2, false, 0},  // Spot 2
-  {42, 43, SPOT_THRESHOLD_CM, false,  3, false, 0}   // Spot 3
+const uint8_t EXIT_SENSOR = 0;
+const uint8_t ENTRY_SENSOR = 5;
+UltrasonicSensor usSensors[] = {
+  {34, 35, EXIT_THRESHOLD_CM,  -1, false, 0},
+  {36, 37, SPOT_THRESHOLD_CM,   0, false, 0},
+  {38, 39, SPOT_THRESHOLD_CM,   1, false, 0},
+  {40, 41, SPOT_THRESHOLD_CM,   2, false, 0},
+  {42, 43, SPOT_THRESHOLD_CM,   3, false, 0},
+  {50, 51, ENTRY_THRESHOLD_CM, -1, false, 0}
 };
+const uint8_t SENSOR_COUNT = sizeof(usSensors) / sizeof(usSensors[0]);
 
+struct LaneReading {
+  bool known;
+  bool candidate;
+};
+LaneReading entryReading = {false, false};
+LaneReading exitReading = {false, false};
 bool spotKnown[4] = {false, false, false, false};
 bool spotCandidate[4] = {false, false, false, false};
 
@@ -91,30 +89,6 @@ void updateLcd(const char* payload) {
   } else {
     printPaddedLine(0, payload, strlen(payload));
     printPaddedLine(1, "", 0);
-  }
-}
-
-// --- Break-Beam Polling ---
-void checkBreakBeam() {
-  static unsigned long lastPoll = 0;
-  if (millis() - lastPoll < 40) return;  // Poll every 40 ms (25 Hz)
-  lastPoll = millis();
-
-  tone(IR_EMITTER_PIN, 38000);
-  delayMicroseconds(1500);
-  bool raw = (digitalRead(BEAM_PIN) == HIGH);  // HIGH = beam broken
-  noTone(IR_EMITTER_PIN);
-
-  if (raw != lastRawBeam) {
-    lastDebounceTime = millis();
-    lastRawBeam = raw;
-  }
-
-  if ((millis() - lastDebounceTime) >= DEBOUNCE_MS && (!beamKnown || raw != beamBroken)) {
-    beamKnown = true;
-    beamBroken = raw;
-    Serial.print("EVT BEAM ");
-    Serial.println(beamBroken ? 1 : 0);
   }
 }
 
@@ -171,53 +145,57 @@ void updateParkingSpot(UltrasonicSensor &s, int dist) {
   }
 }
 
-void checkUltrasonics() {
-  static unsigned long lastPollMs = 0;
-  static uint8_t idx = 0;
-
-  if (millis() - lastPollMs < ULTRASONIC_POLL_MS) return;
-  lastPollMs = millis();
-
-  UltrasonicSensor &s = usSensors[idx];
-  int dist = readDistanceCm(s.trigPin, s.echoPin);
-  idx = (idx + 1) % 5;
-
-  if (!s.isExit) {
-    updateParkingSpot(s, dist);
-    return;
-  }
-
-  // Provisional: a missing echo provides no evidence the exit lane is clear.
+void updateLane(UltrasonicSensor &s, LaneReading &reading, int dist, bool isEntry) {
+  // Provisional: a missing echo provides no evidence either lane is clear.
   if (dist == NO_ECHO_CM || dist == 0) {
     s.streak = 0;
-    if (exitKnown) {
-      exitKnown = false;
-      Serial.println("EVT EXIT ?");
+    if (reading.known) {
+      reading.known = false;
+      // Older clients interpret every EVT BEAM value except 1 as clear.
+      if (!isEntry) Serial.println("EVT EXIT ?");
     }
     return;
   }
-  bool detected = exitKnown && s.occupied
+  bool detected = reading.known && s.occupied
                     ? (dist <= (s.thresholdCm + HYSTERESIS_CM))
                     : (dist <= s.thresholdCm);
 
-  if (!exitKnown || detected != s.occupied) {
-    if (s.streak == 0 || exitCandidate != detected) {
-      exitCandidate = detected;
+  if (!reading.known || detected != s.occupied) {
+    if (s.streak == 0 || reading.candidate != detected) {
+      reading.candidate = detected;
       s.streak = 0;
     }
     s.streak++;
     if (s.streak >= CONFIRM_READS) {
-      exitKnown = true;
+      reading.known = true;
       s.occupied = detected;
       s.streak = 0;
 
-      Serial.print("EVT EXIT ");
+      Serial.print(isEntry ? "EVT BEAM " : "EVT EXIT ");
       Serial.println(s.occupied ? 1 : 0);
     }
   } else {
     s.streak = 0;
   }
 
+}
+
+void checkUltrasonics() {
+  static unsigned long lastPollMs = 0;
+  static uint8_t idx = 0;
+  if (millis() - lastPollMs < ULTRASONIC_POLL_MS) return;
+  lastPollMs = millis();
+
+  UltrasonicSensor &s = usSensors[idx];
+  int dist = readDistanceCm(s.trigPin, s.echoPin);
+  if (idx == ENTRY_SENSOR) {
+    updateLane(s, entryReading, dist, true);
+  } else if (idx == EXIT_SENSOR) {
+    updateLane(s, exitReading, dist, false);
+  } else {
+    updateParkingSpot(s, dist);
+  }
+  idx = (idx + 1) % SENSOR_COUNT;
 }
 
 // --- Spot LED Control ---
@@ -277,9 +255,9 @@ void handleCommand(char* line) {
     Serial.print(requestId);
     if (laneSnapshot) {
       Serial.print(" ");
-      Serial.print(beamKnown ? (beamBroken ? '1' : '0') : '?');
+      Serial.print(entryReading.known ? (usSensors[ENTRY_SENSOR].occupied ? '1' : '0') : '?');
       Serial.print(" ");
-      Serial.println(exitKnown ? (usSensors[0].occupied ? '1' : '0') : '?');
+      Serial.println(exitReading.known ? (usSensors[EXIT_SENSOR].occupied ? '1' : '0') : '?');
       return;
     }
     for (uint8_t spot = 0; spot < 4; spot++) {
@@ -292,7 +270,7 @@ void handleCommand(char* line) {
 
   if (strcmp(cmd, "DIST") == 0) {
     Serial.print("OK DIST");
-    for (int i = 0; i < 5; i++) {
+    for (uint8_t i = 0; i < SENSOR_COUNT; i++) {
       Serial.print(" ");
       Serial.print(readDistanceCm(usSensors[i].trigPin, usSensors[i].echoPin));
       delay(30);
@@ -380,8 +358,6 @@ void handleCommand(char* line) {
 void setup() {
   Serial.begin(115200);
 
-  pinMode(BEAM_PIN, INPUT_PULLUP);
-
   for (int i = 0; i < 2; i++) {
     barriers[i].attach(SERVO_PINS[i]);
     barriers[i].write(BARRIER_CLOSED[i]);
@@ -394,7 +370,7 @@ void setup() {
     setSpotState(i, "OFF");
   }
 
-  for (int i = 0; i < 5; i++) {
+  for (uint8_t i = 0; i < SENSOR_COUNT; i++) {
     pinMode(usSensors[i].trigPin, OUTPUT);
     digitalWrite(usSensors[i].trigPin, LOW);
     pinMode(usSensors[i].echoPin, INPUT);
@@ -407,7 +383,6 @@ void setup() {
 }
 
 void loop() {
-  checkBreakBeam();
   checkUltrasonics();
 
   while (Serial.available() > 0) {
