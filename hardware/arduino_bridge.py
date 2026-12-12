@@ -1,4 +1,5 @@
 import glob
+import logging
 import re
 import secrets
 import threading
@@ -87,10 +88,6 @@ class SpotSerialMonitor:
         expected = f"OK B {barrier_id} {expected_angle}"
         if self._await(lambda line: line == expected, True) is None:
             raise OSError("Barrier command was interrupted")
-
-    def set_spot_indicator(self, spot_id, state):
-        command = f"SPOT {spot_id} {state}"
-        self._set_indicator(command, f"OK {command}")
 
     def set_available_count(self, available, total):
         self.set_lcd("Smart Parking", f"{available} / {total} available")
@@ -214,3 +211,86 @@ class SpotSerialMonitor:
             return frame.decode("ascii").rstrip("\r\n")
         except UnicodeDecodeError:
             return ""
+
+
+class UnoLedLink:
+    """Poll the separate LED port without waiting for input, ACKs or retries."""
+
+    def __init__(self, open_port, *, boot_delay, reply_timeout, retry_interval):
+        self.open_port = open_port
+        self.boot_delay = boot_delay
+        self.reply_timeout = reply_timeout
+        self.retry_interval = retry_interval
+        self.port = None
+        self.next_open = 0
+        self.applied = {}
+        self.buffer = b""
+        self.pending = None
+        self.last_ack = None
+
+    def close(self):
+        if self.port is not None:
+            try:
+                self.port.close()
+            except OSError:
+                pass
+        self.port = None
+        self.applied.clear()
+        self.buffer = b""
+        self.pending = None
+        self.last_ack = None
+
+    def cycle(self, desired):
+        now = time.monotonic()
+        try:
+            self._poll(desired, now)
+        except OSError as error:
+            logging.getLogger(__name__).warning("Uno LED link unavailable: %s", error)
+            self.close()
+            self.next_open = now + self.retry_interval
+
+    def _poll(self, desired, now):
+        if self.port is None:
+            if now >= self.next_open:
+                self.port = self.open_port()
+                self.ready_at = now + self.boot_delay
+            return
+        if now < self.ready_at:
+            return
+        if self.last_ack is not None and now - self.last_ack >= 5:
+            raise OSError("Uno watchdog interval elapsed")
+        if self.pending is not None and now >= self.pending[3]:
+            raise OSError("Timed out waiting for Uno acknowledgment")
+
+        self.buffer += self.port.read(64)
+        while b"\n" in self.buffer:
+            line, self.buffer = self.buffer.split(b"\n", 1)
+            line = line.rstrip(b"\r")
+            if line == b"READY LED" and self.last_ack is not None:
+                raise OSError("Uno restarted")
+            if self.pending is not None and line == self.pending[0]:
+                _, spot, value, _ = self.pending
+                if spot is not None:
+                    self.applied[spot] = value
+                self.pending = None
+                self.last_ack = now
+        if len(self.buffer) > 64:
+            raise OSError("Oversized Uno serial frame")
+        if self.pending is not None:
+            return
+        if self.last_ack is None:
+            self._send("PING", "PONG LED", now)
+            return
+        for spot, state in enumerate(desired):
+            if self.applied.get(spot) != state:
+                command = f"SPOT {spot} {state}"
+                self._send(command, f"OK {command}", now, spot=spot, value=state)
+                return
+        if now - self.last_ack >= 2:
+            self._send("PING", "PONG LED", now)
+
+    def _send(self, command, expected, now, *, spot=None, value=None):
+        data = (command + "\n").encode("ascii")
+        if self.port.write(data) != len(data):
+            raise OSError("Incomplete Uno serial write")
+        self.pending = (expected.encode("ascii"), spot, value, now + self.reply_timeout)

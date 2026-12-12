@@ -4,12 +4,12 @@ import unittest
 from collections import deque
 from pathlib import Path
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from backend import database, parking_sessions
 from backend.app import create_app
-from hardware.arduino_bridge import SpotSerialMonitor
-from hardware.sync_sensors import IndicatorSync, UNKNOWN_SPOTS, publish_readings, run_worker
+from hardware.arduino_bridge import SpotSerialMonitor, UnoLedLink
+from hardware.sync_sensors import IndicatorSync, UNKNOWN_SPOTS, check_distinct_ports, publish_readings, run_worker
 
 
 NOW = 1_800_000_000
@@ -26,6 +26,9 @@ class FakeSerial:
         return self
 
     def __exit__(self, *_):
+        self.close()
+
+    def close(self):
         self.closed = True
 
     def reset_input_buffer(self):
@@ -39,6 +42,9 @@ class FakeSerial:
 
     def read_until(self, delimiter, size):
         return self.frames.popleft() if self.frames else b""
+
+    def read(self, size):
+        return self.read_until(b"\n", size)
 
 
 def snapshot(command, readings="1 0 ? 0"):
@@ -85,7 +91,8 @@ class SerialMonitorTests(unittest.TestCase):
 
             port = FakeSerial(respond)
             monitor = SpotSerialMonitor(port, lambda _: None, Event(), snapshot_interval=2, reply_timeout=1)
-            indicators = IndicatorSync(monitor, lambda: readings)
+            led_link = Mock()
+            indicators = IndicatorSync(monitor, lambda: readings, led_link)
             for _ in range(5):
                 indicators.cycle()
             clock.return_value = 101
@@ -99,7 +106,7 @@ class SerialMonitorTests(unittest.TestCase):
                 indicators.cycle()
             self.assertEqual([cmd for cmd in port.commands if cmd.startswith("LCD ")][-1],
                              "LCD ENTRY CJ12ABC|Welcome! Park P1")
-            self.assertIn("SPOT 0 ASSIGNED", port.commands)
+            led_link.cycle.assert_called_with(("ASSIGNED", "OFF", "OFF", "OFF"))
             clock.return_value = 106.2
             indicators.cycle()
             self.assertEqual(port.commands[-1], "LCD EXIT B12ABC|Extra fee due")
@@ -136,51 +143,93 @@ class SerialMonitorTests(unittest.TestCase):
 
     def test_indicators_send_only_changes_and_resend_after_reconnect(self):
         readings = dict(zip(("P1", "P2", "P3", "P4"), ("available", "reserved", "occupied", "unknown")))
-        updates = []
 
         def respond(command):
-            if command.startswith("LCD "):
-                return [b"OK LCD\n"]
-            return [b"EVT SPOT 0 1\n", f"OK {command}\n".encode()]
+            return [b"PONG LED\n"] if command == "PING" else [f"OK {command}\n".encode()]
 
-        def new_connection():
-            port = FakeSerial(respond)
-            monitor = SpotSerialMonitor(port, updates.append, Event(), snapshot_interval=2, reply_timeout=1)
-            return port, IndicatorSync(
-                monitor, lambda: [{"spot_number": key, "status": value} for key, value in readings.items()]
-            )
-
-        port, indicators = new_connection()
+        port, reconnect = FakeSerial(respond), FakeSerial(respond)
+        link = UnoLedLink(Mock(side_effect=[port, reconnect]), boot_delay=0, reply_timeout=1, retry_interval=1)
+        mega = FakeSerial(lambda _: [b"OK LCD\n"])
+        monitor = SpotSerialMonitor(mega, lambda _: None, Event(), snapshot_interval=2, reply_timeout=1)
+        indicators = IndicatorSync(
+            monitor, lambda: [{"spot_number": key, "status": value} for key, value in readings.items()], link
+        )
         with patch("hardware.sync_sensors.time.monotonic", return_value=100) as clock:
             for _ in range(7):
                 indicators.cycle()
             self.assertEqual(port.commands, [
-                "SPOT 0 FREE", "SPOT 1 ASSIGNED", "SPOT 2 TAKEN", "SPOT 3 OFF",
-                "LCD Smart Parking|1 / 4 available",
+                "PING", "SPOT 0 FREE", "SPOT 1 ASSIGNED", "SPOT 2 TAKEN", "SPOT 3 OFF",
             ])
-            self.assertEqual(updates, [{"P1": True}] * 4)
+            self.assertEqual(mega.commands, ["LCD Smart Parking|1 / 4 available"])
             readings["P1"] = "reserved"
             clock.return_value += 1
             for _ in range(3):
                 indicators.cycle()
-            self.assertEqual(port.commands[5:], ["SPOT 0 ASSIGNED", "LCD Smart Parking|0 / 4 available"])
-            reconnect, indicators = new_connection()
-            for _ in range(5):
+            self.assertEqual(port.commands[5:], ["SPOT 0 ASSIGNED"])
+            self.assertEqual(mega.commands[-1], "LCD Smart Parking|0 / 4 available")
+            with patch.object(port, "read", side_effect=OSError("Uno disconnected")), self.assertLogs():
+                indicators.cycle()
+            self.assertTrue(port.closed)
+            self.assertFalse(mega.closed)
+            indicators.notify("waiting", "entry")
+            indicators.cycle()
+            self.assertEqual(mega.commands[-1], "LCD ENTRY|Show plate")
+            monitor.poll_once()
+            clock.return_value += 1
+            for _ in range(7):
                 indicators.cycle()
             self.assertEqual(reconnect.commands, [
-                "SPOT 0 ASSIGNED", "SPOT 1 ASSIGNED", "SPOT 2 TAKEN", "SPOT 3 OFF",
-                "LCD Smart Parking|0 / 4 available",
+                "PING", "SPOT 0 ASSIGNED", "SPOT 1 ASSIGNED", "SPOT 2 TAKEN", "SPOT 3 OFF",
             ])
 
     def test_indicator_requires_matching_acknowledgment_before_caching(self):
-        port = FakeSerial(lambda _: [b"OK SPOT 1 OFF\n"])
-        monitor = SpotSerialMonitor(port, lambda _: None, Event(), snapshot_interval=2, reply_timeout=0.01)
-        indicators = IndicatorSync(monitor, lambda: [])
-        with self.assertRaisesRegex(OSError, "Timed out"):
-            indicators.cycle()
-        self.assertEqual(indicators.applied, {})
-        self.assertIsNone(indicators.displayed_count)
-        self.assertEqual(port.commands, ["SPOT 0 OFF"])
+        port = FakeSerial(lambda cmd: [b"PONG LED\n" if cmd == "PING" else b"OK SPOT 1 OFF\n"])
+        link = UnoLedLink(lambda: port, boot_delay=0, reply_timeout=1, retry_interval=1)
+        with patch("hardware.sync_sensors.time.monotonic", return_value=100) as clock:
+            for _ in range(5):
+                link.cycle(("OFF",) * 4)
+            self.assertEqual(link.applied, {})
+            self.assertFalse(port.closed)
+            clock.return_value += 1
+            with self.assertLogs() as log:
+                link.cycle(("OFF",) * 4)
+            self.assertIn("Timed out", log.output[0])
+        self.assertTrue(port.closed)
+        self.assertEqual(port.commands, ["PING", "SPOT 0 OFF"])
+
+    def test_uno_watchdog_notification_invalidates_cached_states(self):
+        port = FakeSerial(lambda cmd: [b"PONG LED\n" if cmd == "PING" else f"OK {cmd}\n".encode()])
+        link = UnoLedLink(lambda: port, boot_delay=0, reply_timeout=1, retry_interval=1)
+        with patch("hardware.sync_sensors.time.monotonic", return_value=100):
+            for _ in range(7):
+                link.cycle(("FREE",) * 4)
+            self.assertEqual(len(link.applied), 4)
+            port.frames.append(b"READY LED\n")
+            with self.assertLogs():
+                link.cycle(("FREE",) * 4)
+        self.assertTrue(port.closed)
+        self.assertEqual(link.applied, {})
+
+    def test_serial_port_aliases_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mega, alias, uno = (Path(directory) / name for name in ("mega", "alias", "uno"))
+            mega.touch()
+            uno.touch()
+            check_distinct_ports(str(mega), str(uno))
+            os.link(mega, alias)
+            with self.assertRaisesRegex(OSError, "different physical devices"):
+                check_distinct_ports(str(mega), str(alias))
+            alias.unlink()
+            try:
+                alias.symlink_to(mega)
+            except OSError:
+                # Windows may restrict symlink creation for regular users.
+                with patch.object(Path, "resolve", return_value=mega):
+                    with self.assertRaisesRegex(OSError, "different physical devices"):
+                        check_distinct_ports(str(mega), str(alias))
+            else:
+                with self.assertRaisesRegex(OSError, "different physical devices"):
+                    check_distinct_ports(str(mega), str(alias))
 
     def test_bench_lane_snapshots_route_events_without_blocking_bay_updates(self):
         updates, lane_updates, lane_events, cycles = [], [], [], []

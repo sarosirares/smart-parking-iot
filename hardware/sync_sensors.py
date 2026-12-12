@@ -6,6 +6,8 @@ import math
 import os
 import signal
 import sqlite3
+import stat
+import sys
 import time
 from collections import deque
 from contextlib import closing
@@ -15,7 +17,7 @@ from threading import Event, Thread
 
 from backend import database
 
-from .arduino_bridge import SPOT_NUMBERS, SpotSerialMonitor
+from .arduino_bridge import SPOT_NUMBERS, SpotSerialMonitor, UnoLedLink
 
 
 LOG = logging.getLogger(__name__)
@@ -36,12 +38,12 @@ LCD_MESSAGES = {
 class IndicatorSync:
     """Reconcile the desired outputs against acknowledgments for this connection."""
 
-    def __init__(self, monitor, read_statuses):
+    def __init__(self, monitor, read_statuses, led_link=None):
         self.monitor = monitor
         self.read_statuses = read_statuses
+        self.led_link = led_link
         self.next_read = 0
         self.desired = ()
-        self.applied = {}
         self.displayed_count = None
         self.spot_names = {}
         self.messages = deque(maxlen=8)
@@ -97,13 +99,10 @@ class IndicatorSync:
             self.spot_names = {spot.get("id"): spot["spot_number"] for spot in statuses}
             self.desired = tuple(spots.get(number, "unknown") for number in SPOT_NUMBERS)
             self.next_read = now + 1
+        if self.led_link is not None:
+            self.led_link.cycle(tuple(LED_STATES[status] for status in self.desired))
         if self.show_message(now):
             return
-        for spot_id, status in enumerate(self.desired):
-            if self.applied.get(spot_id) != status:
-                self.monitor.set_spot_indicator(spot_id, LED_STATES[status])
-                self.applied[spot_id] = status
-                return  # Poll serial and service barrier work before the next write.
         count = self.desired.count("available")
         if (not self.message_in_flight and now >= self.message_until and self.waiting_lane is None
                 and self.displayed_count != count):
@@ -124,7 +123,7 @@ def publish_readings(connection, readings):
 
 
 def run_worker(open_port, publish, stop, *, boot_delay, snapshot_interval, reply_timeout,
-               retry_interval, retry_max, bench=None, read_statuses=None):
+               retry_interval, retry_max, bench=None, read_statuses=None, open_led_port=None):
     delay = retry_interval
 
     def publish_live(readings):
@@ -134,6 +133,7 @@ def run_worker(open_port, publish, stop, *, boot_delay, snapshot_interval, reply
 
     while not stop.is_set():
         reason = "Serial worker stopped"
+        led_link = None
         try:
             publish(UNKNOWN_SPOTS)
             with open_port() as port:
@@ -148,7 +148,10 @@ def run_worker(open_port, publish, stop, *, boot_delay, snapshot_interval, reply
                 if bench is not None:
                     bench.attach(monitor)
                 if read_statuses is not None:
-                    indicators = IndicatorSync(monitor, read_statuses)
+                    if open_led_port is not None:
+                        led_link = UnoLedLink(open_led_port, boot_delay=boot_delay, reply_timeout=reply_timeout,
+                                             retry_interval=retry_interval)
+                    indicators = IndicatorSync(monitor, read_statuses, led_link)
                     if bench is not None:
                         bench.notify = indicators.notify
 
@@ -164,6 +167,8 @@ def run_worker(open_port, publish, stop, *, boot_delay, snapshot_interval, reply
             reason = str(error)
             LOG.warning("Sensor link unavailable: %s", error)
         finally:
+            if led_link is not None:
+                led_link.close()
             if bench is not None:
                 bench.link_lost(reason)
                 bench.notify = lambda *args: None
@@ -184,6 +189,34 @@ def positive_seconds(raw):
     if not math.isfinite(value) or value <= 0:
         raise argparse.ArgumentTypeError("Use a positive number of seconds")
     return value
+
+
+def serial_port_identity(port):
+    if os.name == "nt":
+        name = port.upper()
+        if name.startswith(("\\\\.\\", "\\\\?\\")):
+            name = name[4:]
+        if name.startswith("COM") and name[3:].isdigit():
+            return ("com", int(name[3:]))
+    path = Path(port).resolve()
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return ("path", os.path.normcase(str(path)))
+    if stat.S_ISCHR(info.st_mode):
+        if sys.platform.startswith("linux"):
+            # Multiple tty interfaces can belong to a single physical USB board.
+            device = (Path("/sys/class/tty") / path.name / "device").resolve()
+            for parent in (device, *device.parents):
+                if (parent / "idVendor").is_file() and (parent / "idProduct").is_file():
+                    return ("usb", parent)
+        return ("tty", info.st_rdev)
+    return ("file", info.st_dev, info.st_ino)
+
+
+def check_distinct_ports(mega_port, led_port):
+    if serial_port_identity(mega_port) == serial_port_identity(led_port):
+        raise OSError("The Mega and Uno serial ports must refer to different physical devices")
 
 
 def read_operator_commands(commands, stop):
@@ -212,6 +245,7 @@ def main():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--port", default=os.environ.get("SMART_PARKING_SERIAL_PORT"), help="Arduino serial device")
+    parser.add_argument("--led-port", default=os.environ.get("SMART_PARKING_LED_PORT"), help="Uno LED serial device")
     parser.add_argument("--database", type=Path, default=database.DEFAULT_DATABASE_PATH, help="Existing SQLite file")
     parser.add_argument("--baud", type=int, default=115200, help="Serial baud rate")
     parser.add_argument("--boot-delay", type=positive_seconds, default=2.0, help="Board reset wait in seconds")
@@ -229,6 +263,11 @@ def main():
     supervised = os.environ.get("SMART_PARKING_SUPERVISED") == "1"
     if not args.port:
         parser.error("Set --port or SMART_PARKING_SERIAL_PORT")
+    if args.led_port:
+        try:
+            check_distinct_ports(args.port, args.led_port)
+        except (OSError, RuntimeError) as error:
+            parser.error(str(error))
     if args.baud <= 0 or args.read_timeout > args.reply_timeout or args.retry_interval > args.retry_max:
         parser.error("Require a positive baud rate, read timeout <= reply timeout, and retry interval <= retry max")
     if not args.database.is_file():
@@ -255,9 +294,30 @@ def main():
         if not set(SPOT_NUMBERS) <= known_spots:
             parser.error("The parking database must contain spots P1–P4")
 
+        mega_identity = None
+
         def open_port():
+            nonlocal mega_identity
+            if args.led_port:
+                try:
+                    mega_identity = serial_port_identity(args.port)
+                except RuntimeError as error:
+                    raise OSError(str(error)) from error
             return serial.Serial(
                 args.port, args.baud, timeout=args.read_timeout, write_timeout=args.reply_timeout,
+                exclusive=True if os.name == "posix" else None,
+            )
+
+        def open_led_port():
+            # Recheck USB aliases on reconnect because device links can change.
+            try:
+                check_distinct_ports(args.port, args.led_port)
+                if serial_port_identity(args.led_port) == mega_identity:
+                    raise OSError("The Uno serial port points to the connected Mega")
+            except RuntimeError as error:
+                raise OSError(str(error)) from error
+            return serial.Serial(
+                args.led_port, args.baud, timeout=0, write_timeout=0,
                 exclusive=True if os.name == "posix" else None,
             )
 
@@ -283,6 +343,7 @@ def main():
                 boot_delay=args.boot_delay, snapshot_interval=args.snapshot_interval, reply_timeout=args.reply_timeout,
                 retry_interval=args.retry_interval, retry_max=args.retry_max, bench=bench,
                 read_statuses=lambda: database.parking_spot_statuses(connection, int(time.time())),
+                open_led_port=open_led_port if args.led_port else None,
             )
         except KeyboardInterrupt:
             pass
