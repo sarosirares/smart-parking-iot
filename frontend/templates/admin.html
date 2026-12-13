@@ -4,68 +4,64 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Admin Dashboard | Smart Parking</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='parking-map.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='admin.css') }}">
     <script defer src="{{ url_for('static', filename='admin.js') }}"></script>
 </head>
 <body>
-    <div class="admin-shell" id="admin-root"
-         data-overview-url="{{ url_for('admin.overview') }}"
-         data-csrf="{{ csrf_token }}">
-        <header class="admin-header">
-            <div>
-                <h1>Smart Parking Admin</h1>
-                <p class="header-subtitle">
-                    Signed in as <strong>{{ user.username }}</strong> ({{ user.email }})
-                    · <span id="sync-status">Connecting…</span>
-                </p>
-            </div>
-            <nav class="header-nav" aria-label="Admin navigation">
-                <a href="{{ url_for('index') }}">Parking Map</a>
-                <a href="{{ url_for('payments.index') }}">Find &amp; Pay</a>
-                <a href="{{ url_for('vehicles.index') }}">My Vehicles</a>
-                <a href="{{ url_for('health') }}">Health JSON</a>
-                <button type="button" id="refresh-now">Refresh</button>
+    <main class="admin-main" id="admin-root"
+          data-overview-url="{{ url_for('admin.overview') }}"
+          data-csrf="{{ csrf_token }}">
+        <header class="page-header">
+            <h1>Smart Parking Admin</h1>
+            <nav class="account" aria-label="Admin navigation">
+                <a class="button" href="{{ url_for('index') }}">Parking Map</a>
                 <form method="post" action="{{ url_for('auth.logout') }}">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    <button type="submit">Log out</button>
+                    <button type="submit" class="quiet">Log out</button>
                 </form>
             </nav>
         </header>
 
+        <div class="map-toolbar">
+            <p class="availability">Signed in as {{ user.username }} ({{ user.email }})</p>
+            <p id="sync-status" class="map-message">Connecting…</p>
+        </div>
+
         <div id="status-banner" class="status-banner" role="status" aria-live="polite"></div>
 
-        <section class="kpi-grid" aria-label="Live summary">
-            <div class="kpi-card">
-                <div class="kpi-label">Available Spots</div>
-                <div class="kpi-value" id="kpi-spots">— / 4</div>
-                <div class="kpi-sub" id="kpi-spots-detail">—</div>
+        <dl class="parking-information kpi-grid" aria-label="Live summary">
+            <div>
+                <dt>Available Spots</dt>
+                <dd class="kpi-value" id="kpi-spots">— / 4</dd>
+                <dd class="kpi-sub" id="kpi-spots-detail">—</dd>
             </div>
-            <div class="kpi-card">
-                <div class="kpi-label">Active Reservations</div>
-                <div class="kpi-value" id="kpi-reservations">—</div>
-                <div class="kpi-sub" id="kpi-entry-auths">Live entry holds: —</div>
+            <div>
+                <dt>Active Reservations</dt>
+                <dd class="kpi-value" id="kpi-reservations">—</dd>
+                <dd class="kpi-sub" id="kpi-entry-auths">Live entry holds: —</dd>
             </div>
-            <div class="kpi-card">
-                <div class="kpi-label">Active Sessions</div>
-                <div class="kpi-value" id="kpi-sessions">—</div>
-                <div class="kpi-sub" id="kpi-exit-auths">Pending exits: —</div>
+            <div>
+                <dt>Active Sessions</dt>
+                <dd class="kpi-value" id="kpi-sessions">—</dd>
+                <dd class="kpi-sub" id="kpi-exit-auths">Pending exits: —</dd>
             </div>
-            <div class="kpi-card">
-                <div class="kpi-label">Total Revenue</div>
-                <div class="kpi-value" id="kpi-revenue">— RON</div>
-                <div class="kpi-sub" id="kpi-payments-count">— payments</div>
+            <div>
+                <dt>Total Revenue</dt>
+                <dd class="kpi-value" id="kpi-revenue">— RON</dd>
+                <dd class="kpi-sub" id="kpi-payments-count">— payments</dd>
             </div>
-            <div class="kpi-card">
-                <div class="kpi-label">Accounts &amp; Fleet</div>
-                <div class="kpi-value" id="kpi-users">—</div>
-                <div class="kpi-sub" id="kpi-vehicles">— active vehicles</div>
+            <div>
+                <dt>Accounts &amp; Fleet</dt>
+                <dd class="kpi-value" id="kpi-users">—</dd>
+                <dd class="kpi-sub" id="kpi-vehicles">— active vehicles</dd>
             </div>
-            <div class="kpi-card">
-                <div class="kpi-label">Hardware Worker</div>
-                <div class="kpi-value" id="kpi-hardware">—</div>
-                <div class="kpi-sub" id="kpi-hardware-sub">Mega / Uno status</div>
+            <div>
+                <dt>Hardware Worker</dt>
+                <dd class="kpi-value" id="kpi-hardware">—</dd>
+                <dd class="kpi-sub" id="kpi-hardware-sub">Mega / Uno status</dd>
             </div>
-        </section>
+        </dl>
 
         <div class="tab-bar" role="tablist" aria-label="Admin sections">
             <button type="button" class="tab-btn" role="tab" data-tab="spots" aria-selected="true">Spots &amp; Config</button>
@@ -77,7 +73,7 @@
 
         <!-- TAB 1: SPOTS & CONFIG -->
         <section class="tab-panel" data-panel="spots">
-            <div class="panel">
+            <div class="surface panel">
                 <div class="panel-head">
                     <h2>Parking Bays (P1–P4)</h2>
                     <span class="muted">Live sensor readings and logical allocations synced from Arduino Mega and SQLite.</span>
@@ -85,18 +81,18 @@
                 <div id="spots-grid" class="spots-grid"></div>
             </div>
 
-            <div class="panel">
+            <div class="surface panel">
                 <div class="panel-head">
                     <h2>Active System Configuration</h2>
                     <span class="muted">Loaded from environment variables when Flask started.</span>
                 </div>
-                <dl id="config-list" class="config-list"></dl>
+                <dl id="config-list" class="parking-information config-list"></dl>
             </div>
         </section>
 
         <!-- TAB 2: HARDWARE & GATES -->
         <section class="tab-panel" data-panel="hardware" hidden>
-            <div class="panel">
+            <div class="surface panel">
                 <div class="panel-head">
                     <h2>Raspberry Pi Hardware Worker Telemetry</h2>
                     <span class="muted" id="hw-updated-label">No telemetry reported yet</span>
@@ -109,7 +105,7 @@
                     Keep physical barrier arms disconnected unless clearance is verified.
                 </p>
                 <div class="btn-row">
-                    <button type="button" class="btn-primary" data-hw-cmd="rearm">Rearm Both Lanes</button>
+                    <button type="button" class="primary" data-hw-cmd="rearm">Rearm Both Lanes</button>
                     <button type="button" data-hw-cmd="rearm_entry">Rearm Entry</button>
                     <button type="button" data-hw-cmd="rearm_exit">Rearm Exit</button>
                     <button type="button" class="btn-warn" data-hw-cmd="barrier_open" data-hw-lane="entry">Open Entry Barrier</button>
@@ -121,7 +117,7 @@
                 </div>
             </div>
 
-            <div class="panel">
+            <div class="surface panel">
                 <h2>Hardware Command Queue</h2>
                 <div class="table-wrap">
                     <table>
@@ -144,7 +140,7 @@
 
         <!-- TAB 3: SESSIONS & GATE AUTHORIZATIONS -->
         <section class="tab-panel" data-panel="sessions" hidden>
-            <div class="panel">
+            <div class="surface panel">
                 <h2>Active &amp; Paid Parking Sessions</h2>
                 <div class="table-wrap">
                     <table>
@@ -166,7 +162,7 @@
             </div>
 
             <div class="panel-grid">
-                <div class="panel">
+                <div class="surface panel">
                     <h2>Entry Authorizations</h2>
                     <div class="table-wrap">
                         <table>
@@ -184,7 +180,7 @@
                     </div>
                 </div>
 
-                <div class="panel">
+                <div class="surface panel">
                     <h2>Exit Authorizations</h2>
                     <div class="table-wrap">
                         <table>
@@ -203,7 +199,7 @@
                 </div>
             </div>
 
-            <div class="panel">
+            <div class="surface panel">
                 <h2>Completed Parking Sessions</h2>
                 <div class="table-wrap">
                     <table>
@@ -227,7 +223,7 @@
 
         <!-- TAB 4: RESERVATIONS -->
         <section class="tab-panel" data-panel="reservations" hidden>
-            <div class="panel">
+            <div class="surface panel">
                 <div class="panel-head">
                     <h2>Create Reservation on Behalf of User</h2>
                     <button type="button" id="expire-reservations-btn">Expire Overdue Now</button>
@@ -260,11 +256,11 @@
                         Window (sec, optional)
                         <input name="arrival_window_seconds" type="number" min="1" placeholder="Default">
                     </label>
-                    <button type="submit" class="btn-primary">Reserve Spot</button>
+                    <button type="submit" class="primary">Reserve Spot</button>
                 </form>
             </div>
 
-            <div class="panel">
+            <div class="surface panel">
                 <h2>All Reservations</h2>
                 <div class="table-wrap">
                     <table>
@@ -289,7 +285,7 @@
         <!-- TAB 5: USERS & VEHICLES -->
         <section class="tab-panel" data-panel="users" hidden>
             <div class="panel-grid">
-                <div class="panel">
+                <div class="surface panel">
                     <h2>Create User Account</h2>
                     <form id="create-user-form" class="inline-form">
                         <label class="field">
@@ -304,11 +300,11 @@
                             Password (15+ chars)
                             <input name="password" type="password" minlength="15" maxlength="128" required>
                         </label>
-                        <button type="submit" class="btn-primary">Create Account</button>
+                        <button type="submit" class="primary">Create Account</button>
                     </form>
                 </div>
 
-                <div class="panel">
+                <div class="surface panel">
                     <h2>Add or Reactivate Vehicle</h2>
                     <form id="add-vehicle-form" class="inline-form">
                         <label class="field">
@@ -319,12 +315,12 @@
                             License plate
                             <input name="license_plate" placeholder="CJ12ABC" required>
                         </label>
-                        <button type="submit" class="btn-primary">Save Vehicle</button>
+                        <button type="submit" class="primary">Save Vehicle</button>
                     </form>
                 </div>
             </div>
 
-            <div class="panel">
+            <div class="surface panel">
                 <h2>Accounts</h2>
                 <div class="table-wrap">
                     <table>
@@ -345,7 +341,7 @@
                 </div>
             </div>
 
-            <div class="panel">
+            <div class="surface panel">
                 <h2>Registered Vehicles</h2>
                 <div class="table-wrap">
                     <table>
@@ -364,6 +360,6 @@
                 </div>
             </div>
         </section>
-    </div>
+    </main>
 </body>
 </html>

@@ -23,7 +23,7 @@
                 <button type="button" data-dialog="reservations-dialog">My Reservations</button>
                 <button type="button" data-dialog="vehicles-dialog">My Vehicles</button>
                 <button type="button" data-dialog="parking-dialog">My Parking</button>
-                {% if user.role == 'admin' %}<a href="{{ url_for('admin.dashboard') }}">Admin</a>{% endif %}
+                {% if user.role == 'admin' %}<a class="button" href="{{ url_for('admin.dashboard') }}">Admin</a>{% endif %}
                 {% endif %}
                 {% if auth_enabled %}
                 <button type="button" data-dialog="find-pay-dialog">Find &amp; Pay</button>
