@@ -14,30 +14,25 @@ The web map, LEDs, and LCD use the same backend parking statuses. Physical senso
 
 ## Run on the Raspberry Pi
 
-From the repository root, activate the project virtual environment and install the web and serial dependencies.
+On a fresh setup, install the web and serial dependencies into the Raspberry Pi's existing virtual environment.
 
 ```bash
+source ~/lpr-venv/bin/activate
 python -m pip install -r requirements.txt -r hardware/requirements.txt
 ```
 
 The supervised hardware workflow also requires Picamera2 and FastALPR in the worker's Python environment. Flash the Mega sketch in `hardware/megaservoandled/` and the Uno sketch in `hardware/uno_parking_leds/`.
 
-Initialize the local database on a fresh setup with `python -m backend.database`. For an existing installation, use its existing database. Set `SMART_PARKING_SECRET_KEY` from your persistent local configuration before starting Flask. Set the same sensor freshness limit in both the Flask and worker environments.
+Initialize the local database on a fresh setup with `python -m backend.database`. The launcher uses the existing database and reads the Flask signing key from `~/.config/smart-parking/secret-key`. Keep that file private and readable by the account running the launcher.
 
 ```bash
-export SMART_PARKING_SENSOR_MAX_AGE_SECONDS=8
-python -m flask --app backend.app:create_app run --host 0.0.0.0
+chmod +x start.sh  # Once, if the checkout did not preserve the executable bit
+./start.sh
 ```
 
-In the worker terminal, use the actual paths for the two boards. Both port settings are required. Stable USB device links are preferable when available.
+Run from the repository root with both barrier arms disconnected until physical clearance can be verified. The launcher waits for Flask and SQLite to report healthy on port 5000 before opening the interactive hardware worker. It sets an 8-second sensor freshness limit and enables supervised operation. Use `quit` or Ctrl+C to stop the system.
 
-```bash
-export SMART_PARKING_SENSOR_MAX_AGE_SECONDS=8
-export SMART_PARKING_SERIAL_PORT='/dev/serial/by-id/<Mega>'
-export SMART_PARKING_LED_PORT='/dev/serial/by-id/<Uno>'
-export SMART_PARKING_SUPERVISED=1
-python -m hardware.sync_sensors
-```
+The default USB paths match the verified Mega and Uno connections. If a board moves to a different USB socket, check `ls -l /dev/serial/by-path/` and set `SMART_PARKING_SERIAL_PORT` (Mega) or `SMART_PARKING_LED_PORT` (Uno) before launching.
 
 Enable supervised barrier operation only with both barrier arms disconnected until physical clearance can be verified. The worker starts disarmed. With both lanes confirmed clear, enter `rearm`. Use `status` to inspect lane state, `rearm` after a communication fault, or `rearm entry` / `rearm exit` for a critical fault isolated to one lane. Use `quit` to stop. Automatic confirmation infers passage from sustained valid clearance in this prototype.
 
